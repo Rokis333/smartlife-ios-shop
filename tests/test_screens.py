@@ -47,16 +47,28 @@ def all_buttons(kb):
 
 
 def test_main_menu_buttons(content):
-    buttons = all_buttons(main_inline_kb(content))
+    kb = main_inline_kb(content)
+    buttons = all_buttons(kb)
     labels = [b.text for b in buttons]
     assert any("Каталог" in label for label in labels)
     assert any("Корзина" in label for label in labels)
-    assert all(b.style == "primary" for b in buttons)
+    assert len(kb.inline_keyboard[0]) == 1
+    assert kb.inline_keyboard[0][0].text == "🛍 Каталог"
+    assert kb.inline_keyboard[0][0].style == "success"
+    assert all(len(row) > 1 for row in kb.inline_keyboard[1:])
+    by_text = {b.text: b for b in buttons}
+    assert by_text["🧺 Корзина"].style == "success"
+    assert by_text["👤 Профиль"].style is None
+    assert by_text["💬 Поддержка"].style == "danger"
+    assert by_text["❓ Как это работает"].style is None
+    assert by_text["📄 Публичная оферта"].style is None
     assert all(len(b.callback_data.encode("utf-8")) <= 64 for b in buttons if b.callback_data)
 
 
 def test_inline_button_colors(db, content, settings):
-    assert btn("🛍 Каталог", "catalog").style == "primary"
+    assert btn("🛍 Каталог", "catalog").style == "success"
+    assert btn("🧺 Корзина", "cart").style == "success"
+    assert btn("🛍 Каталог", "catalog", style="none").style is None
     assert btn("📱 Открыть QR / СБП", "pay").style == "success"
     assert btn("✖️ Отмена", "cancel").style == "danger"
     assert btn("1 / 3", "noop").style is None
@@ -65,18 +77,91 @@ def test_inline_button_colors(db, content, settings):
     db.ensure_user(1, "tester", "Тест")
     product = db.list_products(active_only=True)[0]
     db.toggle_cart(1, int(product["id"]))
-    db.toggle_offer(1)
     _, kb = cart_screen(
         db,
         content,
         settings,
         1,
-        payment_methods=[("telegram_stars", "⭐ Оплатить звёздами")],
+        payment_methods=[
+            ("platega_qr", "📱 QR / СБП"),
+            ("telegram_stars", "⭐ Звёзды Telegram"),
+            ("cryptobot", "🪙 CryptoBot"),
+        ],
     )
+    buttons = {b.text: b for b in all_buttons(kb)}
+    assert any(b.style == "danger" and b.text.startswith("❌ Убрать") for b in buttons.values())
+    assert buttons["🏷 Ввести промокод"].style is None
+    assert buttons["☐ Принимаю условия оферты"].style == "danger"
+    assert buttons["📄 Читать Публичную оферту"].style is None
+    assert buttons["📱 QR / СБП"].style == "success"
+    assert buttons["⭐ Звёзды Telegram"].style is None
+    assert buttons["🪙 CryptoBot"].style is None
+    assert buttons["🛍 Каталог"].style == "success"
+    assert buttons["🏠 Главное меню"].style == "primary"
+
+    db.toggle_offer(1)
+    _, kb = cart_screen(db, content, settings, 1)
+    buttons = {b.text: b for b in all_buttons(kb)}
+    assert buttons["✅ Условия оферты приняты"].style == "success"
+
+
+def test_catalog_color_mapping_and_selection(db, content, settings):
+    db.ensure_user(1, "tester", "Тест")
+    _, kb = catalog_screen(db, content, settings, 1)
     buttons = all_buttons(kb)
-    assert any(b.style == "danger" and b.text.startswith("❌ Убрать") for b in buttons)
-    assert any(b.style == "success" and "Оплатить" in b.text for b in buttons)
-    assert any(b.style == "primary" and "Главное меню" in b.text for b in buttons)
+    category_buttons = {
+        b.callback_data: b for b in buttons if b.callback_data and b.callback_data.startswith("cat:")
+    }
+    categories = {int(c["id"]): c for c in db.get_categories_with_counts()}
+    by_slug = {str(c["slug"]): b for cid, c in categories.items() for b in category_buttons.values() if f":{cid}:" in b.callback_data}
+    assert by_slug["banks"].text.startswith("🟡")
+    assert by_slug["banks"].style is None
+    assert by_slug["russian"].style == "success"
+    assert by_slug["foreign"].text.startswith("🟣")
+    assert by_slug["foreign"].style is None
+
+    russian = next(c for c in categories.values() if c["slug"] == "russian")
+    _, kb = category_screen(db, content, settings, 1, int(russian["id"]), 1)
+    products = {str(p["sku"]): p for p in db.list_products(int(russian["id"]), active_only=True)}
+    toggle_buttons = {
+        b.callback_data: b for b in all_buttons(kb) if b.callback_data and b.callback_data.startswith("toggle:")
+    }
+    styles = {
+        sku: toggle_buttons[f"toggle:{int(products[sku]['id'])}:{int(russian['id'])}:1"]
+        for sku in ("max", "vk", "ok", "avito", "mailru")
+        if sku in products
+    }
+    assert styles["max"].text.startswith("🟣")
+    assert styles["max"].style is None
+    assert styles["vk"].style == "primary"
+    assert styles["ok"].text.startswith("🟠")
+    assert styles["ok"].style is None
+    assert styles["avito"].style == "success"
+    assert styles["mailru"].text.startswith("⚪")
+    assert styles["mailru"].style is None
+    assert any(b.style == "success" for sku, b in styles.items() if sku not in ("max", "vk", "ok", "mailru"))
+
+    db.toggle_cart(1, int(products["max"]["id"]))
+    _, kb = category_screen(db, content, settings, 1, int(russian["id"]), 1)
+    max_button = next(
+        b for b in all_buttons(kb)
+        if b.callback_data == f"toggle:{int(products['max']['id'])}:{int(russian['id'])}:1"
+    )
+    assert max_button.style == "success"
+    assert max_button.text.startswith("✅")
+
+    banks = next(c for c in categories.values() if c["slug"] == "banks")
+    _, kb = category_screen(db, content, settings, 1, int(banks["id"]), 1)
+    bank_products = {str(p["sku"]): p for p in db.list_products(int(banks["id"]), active_only=True)}
+    bank_buttons = {
+        b.callback_data: b for b in all_buttons(kb) if b.callback_data and b.callback_data.startswith("toggle:")
+    }
+    sber_btn = bank_buttons[f"toggle:{int(bank_products['sber']['id'])}:{int(banks['id'])}:1"]
+    assert sber_btn.style == "success"
+    other_bank = next(sku for sku in bank_products if sku != "sber")
+    other_btn = bank_buttons[f"toggle:{int(bank_products[other_bank]['id'])}:{int(banks['id'])}:1"]
+    assert other_btn.text.startswith("🟡")
+    assert other_btn.style is None
 
 
 def test_catalog_and_category_screens(db, content, settings):
