@@ -11,7 +11,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from apple_accounts import account_for_cart_items
 from config import Content, Settings
 from db import Database
-from handlers.common import edit_screen
+from handlers.common import MAIN_MENU_PHOTO, edit_screen, send_photo_screen
 from payments import PaymentError, method_label, stars_for_rub
 from screens import (
     SEP,
@@ -129,9 +129,11 @@ def build_cart_router(
             if text.split()[0].lstrip("/").split("@")[0].lower() == "start":
                 from screens import main_inline_kb
 
-                await message.answer(
+                await send_photo_screen(
+                    message,
+                    MAIN_MENU_PHOTO,
                     render_template(content.start_text, content, settings),
-                    reply_markup=main_inline_kb(content),
+                    main_inline_kb(content),
                 )
             else:
                 await message.answer("Ввод промокода отменён. Открыть меню — /start.")

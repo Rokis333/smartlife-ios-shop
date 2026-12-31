@@ -10,7 +10,13 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from config import Content, Settings
 from db import Database
-from handlers.common import edit_screen
+from handlers.common import (
+    CATALOG_PHOTO,
+    MAIN_MENU_PHOTO,
+    edit_screen,
+    send_photo_screen,
+    show_photo_screen,
+)
 from screens import (
     SEP,
     btn,
@@ -108,19 +114,19 @@ def build_catalog_router(
                         await message.answer(screen[0], reply_markup=screen[1])
                         return
         text, kb = start_screen()
-        await message.answer(text, reply_markup=kb)
+        await send_photo_screen(message, MAIN_MENU_PHOTO, text, kb)
 
     @router.message(Command("menu", "help"))
     async def cmd_menu(message: Message, state: FSMContext) -> None:
         await state.clear()
         text, kb = start_screen()
-        await message.answer(text, reply_markup=kb)
+        await send_photo_screen(message, MAIN_MENU_PHOTO, text, kb)
 
     @router.message(Command("catalog"))
     async def cmd_catalog(message: Message, state: FSMContext) -> None:
         await state.clear()
         text, kb = catalog_screen(db, content, settings, message.from_user.id)
-        await message.answer(text, reply_markup=kb)
+        await send_photo_screen(message, CATALOG_PHOTO, text, kb)
 
     @router.message(Command("profile"))
     async def cmd_profile(message: Message, state: FSMContext) -> None:
@@ -154,7 +160,7 @@ def build_catalog_router(
         await state.clear()
         await callback.answer()
         text, kb = start_screen()
-        await edit_screen(callback, text, kb)
+        await show_photo_screen(callback, MAIN_MENU_PHOTO, text, kb)
 
     @router.callback_query(F.data == "how")
     async def cb_how(callback: CallbackQuery, state: FSMContext) -> None:
@@ -188,7 +194,7 @@ def build_catalog_router(
         await state.clear()
         await callback.answer()
         text, kb = catalog_screen(db, content, settings, callback.from_user.id)
-        await edit_screen(callback, text, kb)
+        await show_photo_screen(callback, CATALOG_PHOTO, text, kb)
 
     @router.callback_query(F.data.startswith("cat:"))
     async def cb_category(callback: CallbackQuery, state: FSMContext) -> None:
@@ -203,7 +209,7 @@ def build_catalog_router(
         if not screen:
             await callback.answer("Раздел не найден", show_alert=True)
             text, kb = catalog_screen(db, content, settings, callback.from_user.id)
-            await edit_screen(callback, text, kb)
+            await show_photo_screen(callback, CATALOG_PHOTO, text, kb)
             return
         await callback.answer()
         await edit_screen(callback, screen[0], screen[1])
@@ -222,7 +228,8 @@ def build_catalog_router(
         except ValueError:
             await callback.answer("Приложение сейчас недоступно", show_alert=True)
             return
-        if category_id == 0:
+        is_catalog = category_id == 0
+        if is_catalog:
             text, kb = catalog_screen(db, content, settings, callback.from_user.id)
         else:
             screen = category_screen(
@@ -231,9 +238,13 @@ def build_catalog_router(
             if screen:
                 text, kb = screen
             else:
+                is_catalog = True
                 text, kb = catalog_screen(db, content, settings, callback.from_user.id)
         await callback.answer("Добавлено в корзину" if added else "Удалено из корзины")
-        await edit_screen(callback, text, kb)
+        if is_catalog:
+            await show_photo_screen(callback, CATALOG_PHOTO, text, kb)
+        else:
+            await edit_screen(callback, text, kb)
 
     @router.message(SupportForm.waiting_message)
     async def msg_support_request(message: Message, state: FSMContext) -> None:
