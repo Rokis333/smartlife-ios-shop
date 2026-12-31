@@ -9,6 +9,7 @@ from handlers.catalog import build_catalog_router
 from handlers.common import (
     CATALOG_PHOTO,
     MAIN_MENU_PHOTO,
+    PAID_ORDER_PHOTO,
     edit_screen,
     send_photo_screen,
     show_photo_screen,
@@ -114,9 +115,12 @@ def media_path(photo):
 def test_photo_assets_exist():
     assert MAIN_MENU_PHOTO.is_file()
     assert CATALOG_PHOTO.is_file()
+    assert PAID_ORDER_PHOTO.is_file()
     assert MAIN_MENU_PHOTO.stat().st_size > 0
     assert CATALOG_PHOTO.stat().st_size > 0
-    assert MAIN_MENU_PHOTO != CATALOG_PHOTO
+    assert PAID_ORDER_PHOTO.stat().st_size > 0
+    assert MAIN_MENU_PHOTO == CATALOG_PHOTO
+    assert PAID_ORDER_PHOTO != MAIN_MENU_PHOTO
 
 
 def test_send_photo_screen_caps_caption():

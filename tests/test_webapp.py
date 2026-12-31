@@ -117,21 +117,27 @@ def test_delivery_uses_public_order_page_when_configured(tmp_path):
     class FakeBot:
         def __init__(self):
             self.sent = []
+            self.photos = []
 
         async def send_message(self, chat_id, text, **kwargs):
             self.sent.append((chat_id, text, kwargs))
+
+        async def send_photo(self, chat_id, photo, caption=None, reply_markup=None, **kwargs):
+            self.photos.append((chat_id, photo, caption, reply_markup))
 
     bot = FakeBot()
     asyncio.run(
         activate_order(bot, db, settings, content, order_id, payment_id="demo")
     )
-    assert len(bot.sent) == 1
-    chat_id, text, kwargs = bot.sent[0]
+    assert not bot.sent
+    assert len(bot.photos) == 1
+    chat_id, photo, caption, reply_markup = bot.photos[0]
     assert chat_id == 1
-    assert "Оплата получена" in text
+    assert "Оплата получена" in caption
+    assert Path(getattr(photo, "path", str(photo))) == ROOT / "assets" / "warning.jpg"
     token = db.get_order(order_id)["public_token"]
     assert token
-    button = kwargs["reply_markup"].inline_keyboard[0][0]
+    button = reply_markup.inline_keyboard[0][0]
     assert button.text == "📲 Открыть заказ и установить"
     assert button.url == f"https://takt-planer.ru/payment/return?orderId={token}"
     db.close()

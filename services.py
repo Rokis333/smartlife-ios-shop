@@ -6,13 +6,14 @@ from typing import Any
 
 from aiogram import Bot
 from aiogram.types import (
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LabeledPrice,
     LinkPreviewOptions,
 )
 
-from config import Content, Settings
+from config import Content, Settings, WARNING_PHOTO
 from db import Database
 from payments import stars_for_rub
 from screens import SEP, render_template
@@ -166,12 +167,20 @@ async def _send_order_page_message(
             ],
         ]
     )
-    await bot.send_message(
-        int(order["user_id"]),
-        text,
-        reply_markup=kb,
-        link_preview_options=_no_preview(),
-    )
+    if paid_message:
+        await bot.send_photo(
+            chat_id=int(order["user_id"]),
+            photo=FSInputFile(str(WARNING_PHOTO)),
+            caption=text[:1024],
+            reply_markup=kb,
+        )
+    else:
+        await bot.send_message(
+            int(order["user_id"]),
+            text,
+            reply_markup=kb,
+            link_preview_options=_no_preview(),
+        )
     return 1
 
 
@@ -193,11 +202,11 @@ async def deliver_paid_order(
         )
     sent = 0
     if include_summary:
-        await bot.send_message(
-            int(order["user_id"]),
-            summary_text(order, content),
+        await bot.send_photo(
+            chat_id=int(order["user_id"]),
+            photo=FSInputFile(str(WARNING_PHOTO)),
+            caption=summary_text(order, content)[:1024],
             reply_markup=summary_kb(),
-            link_preview_options=_no_preview(),
         )
         sent += 1
     sent += await _send_order_items(bot, db, settings, content, order)

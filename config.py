@@ -8,6 +8,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
+COVER_PHOTO = BASE_DIR / "assets" / "cover.jpg"
+WARNING_PHOTO = BASE_DIR / "assets" / "warning.jpg"
 
 DEFAULT_START_TEXT = (
     "<b>{brand}</b>\n"

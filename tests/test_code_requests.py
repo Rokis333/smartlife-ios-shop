@@ -141,6 +141,16 @@ class FakeBot:
         self.sent.append((int(chat_id), text, kwargs))
         return FakeSentMessage(message_id=500 + len(self.sent), chat_id=int(chat_id))
 
+    async def send_photo(self, chat_id, photo, caption=None, reply_markup=None, **kwargs):
+        self.sent.append(
+            (
+                int(chat_id),
+                caption or "",
+                {"reply_markup": reply_markup, "photo": photo, **kwargs},
+            )
+        )
+        return FakeSentMessage(message_id=500 + len(self.sent), chat_id=int(chat_id))
+
     async def edit_message_text(self, **kwargs):
         self.edited.append(kwargs)
 

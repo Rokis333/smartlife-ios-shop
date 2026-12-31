@@ -11,9 +11,11 @@ from aiogram.types import (
     Message,
 )
 
-BASE_DIR = Path(__file__).resolve().parents[1]
-MAIN_MENU_PHOTO = BASE_DIR / "assets" / "main_menu.jpg"
-CATALOG_PHOTO = BASE_DIR / "assets" / "catalog.jpg"
+from config import COVER_PHOTO, WARNING_PHOTO
+
+MAIN_MENU_PHOTO = COVER_PHOTO
+CATALOG_PHOTO = COVER_PHOTO
+PAID_ORDER_PHOTO = WARNING_PHOTO
 
 
 async def edit_screen(
