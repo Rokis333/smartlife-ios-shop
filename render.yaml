@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: smartlife-shop-test
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PAYMENT_MODE
+        value: demo
+      - key: WEB_HOST
+        value: 0.0.0.0
+      - key: YANDEX_DISK_PUBLIC_URL
+        value: https://disk.yandex.ru/d/2oec0093m74Tqg
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: APPLE_ID_LOGIN
+        sync: false
+      - key: APPLE_ID_PASSWORD
+        sync: false
+      - key: APPLE_ID_SBER_LOGIN
+        sync: false
+      - key: APPLE_ID_SBER_PASSWORD
+        sync: false

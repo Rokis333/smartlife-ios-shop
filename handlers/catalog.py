@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import logging
+
+from aiogram import F, Router
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+
+from config import Content, Settings
+from db import Database
+from handlers.common import edit_screen
+from screens import (
+    btn,
+    catalog_screen,
+    category_screen,
+    main_inline_kb,
+    order_detail_screen,
+    orders_screen,
+    profile_screen,
+    render_template,
+)
+from services import refresh_order_payment
+from utils import esc, is_http_url
+
+log = logging.getLogger(__name__)
+
+
+def build_catalog_router(
+    db: Database, settings: Settings, content: Content, payment_manager=None
+) -> Router:
+    router = Router(name="catalog")
+
+    def start_screen() -> tuple[str, InlineKeyboardMarkup]:
+        return render_template(content.start_text, content, settings), main_inline_kb(content)
+
+    def how_screen() -> tuple[str, InlineKeyboardMarkup]:
+        text = render_template(content.how_it_works, content, settings)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("🛍 Каталог", "catalog"), btn("🏠 Главное меню", "menu")]
+            ]
+        )
+        return text, kb
+
+    def support_screen() -> tuple[str, InlineKeyboardMarkup]:
+        text = render_template(content.support_text, content, settings)
+        rows = []
+        if is_http_url(content.support_url):
+            rows.append([btn("💬 Написать в поддержку", url=content.support_url.strip())])
+        rows.append([btn("🏠 Главное меню", "menu")])
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def offer_screen() -> tuple[str, InlineKeyboardMarkup]:
+        text = render_template(content.offer_text, content, settings)
+        rows = []
+        if is_http_url(content.offer_url):
+            rows.append([btn("📄 Открыть оферту", url=content.offer_url.strip())])
+        rows.append([btn("⬅️ Вернуться в корзину", "cart")])
+        rows.append([btn("🏠 Главное меню", "menu")])
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def profile_for(user) -> tuple[str, InlineKeyboardMarkup]:
+        name = user.full_name or user.first_name or "—"
+        return profile_screen(db, content, settings, user.id, name)
+
+    # ---------- commands ----------
+
+    @router.message(CommandStart())
+    async def cmd_start(message: Message, command: CommandObject, state: FSMContext) -> None:
+        await state.clear()
+        args = (command.args or "").strip()
+        if args.startswith("order_"):
+            try:
+                order_id = int(args.split("_", 1)[1])
+            except (ValueError, IndexError):
+                order_id = 0
+            if order_id:
+                order = db.get_order(order_id)
+                if order and int(order["user_id"]) == message.from_user.id:
+                    provider = order["payment_provider"] if "payment_provider" in order.keys() else ""
+                    if (
+                        order["status"] == "pending"
+                        and order["payment_id"]
+                        and provider != "telegram_stars"
+                        and payment_manager is not None
+                    ):
+                        try:
+                            await refresh_order_payment(
+                                message.bot, db, settings, content, payment_manager, order_id
+                            )
+                        except Exception:
+                            log.exception("Payment check failed for order #%s", order_id)
+                    screen = order_detail_screen(
+                        db, content, settings, message.from_user.id, order_id
+                    )
+                    if screen:
+                        await message.answer(screen[0], reply_markup=screen[1])
+                        return
+        text, kb = start_screen()
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(Command("menu", "help"))
+    async def cmd_menu(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        text, kb = start_screen()
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(Command("catalog"))
+    async def cmd_catalog(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        text, kb = catalog_screen(db, content, settings, message.from_user.id)
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(Command("profile"))
+    async def cmd_profile(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        text, kb = profile_for(message.from_user)
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(Command("orders"))
+    async def cmd_orders(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        text, kb = orders_screen(db, content, settings, message.from_user.id)
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(Command("support", "how", "offer"))
+    async def cmd_misc(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        command = (message.text or "").split(maxsplit=1)[0].lstrip("/").split("@")[0].lower()
+        if command == "support":
+            text, kb = support_screen()
+        elif command == "offer":
+            text, kb = offer_screen()
+        else:
+            text, kb = how_screen()
+        await message.answer(text, reply_markup=kb)
+
+    # ---------- callbacks: static screens ----------
+
+    @router.callback_query(F.data == "menu")
+    async def cb_menu(callback: CallbackQuery) -> None:
+        await callback.answer()
+        text, kb = start_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data == "how")
+    async def cb_how(callback: CallbackQuery) -> None:
+        await callback.answer()
+        text, kb = how_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data == "support")
+    async def cb_support(callback: CallbackQuery) -> None:
+        await callback.answer()
+        text, kb = support_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data == "offer")
+    async def cb_offer(callback: CallbackQuery) -> None:
+        await callback.answer()
+        text, kb = offer_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data == "noop")
+    async def cb_noop(callback: CallbackQuery) -> None:
+        await callback.answer()
+
+    # ---------- callbacks: catalog ----------
+
+    @router.callback_query(F.data == "catalog")
+    async def cb_catalog(callback: CallbackQuery) -> None:
+        await callback.answer()
+        text, kb = catalog_screen(db, content, settings, callback.from_user.id)
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data.startswith("cat:"))
+    async def cb_category(callback: CallbackQuery) -> None:
+        try:
+            _, cat_s, page_s = callback.data.split(":")
+            category_id, page = int(cat_s), int(page_s)
+        except ValueError:
+            await callback.answer("Кнопка устарела", show_alert=True)
+            return
+        screen = category_screen(db, content, settings, callback.from_user.id, category_id, page)
+        if not screen:
+            await callback.answer("Раздел не найден", show_alert=True)
+            text, kb = catalog_screen(db, content, settings, callback.from_user.id)
+            await edit_screen(callback, text, kb)
+            return
+        await callback.answer()
+        await edit_screen(callback, screen[0], screen[1])
+
+    @router.callback_query(F.data.startswith("toggle:"))
+    async def cb_toggle(callback: CallbackQuery) -> None:
+        try:
+            _, pid_s, cat_s, page_s = callback.data.split(":")
+            product_id, category_id, page = int(pid_s), int(cat_s), int(page_s)
+        except ValueError:
+            await callback.answer("Кнопка устарела", show_alert=True)
+            return
+        try:
+            added = db.toggle_cart(callback.from_user.id, product_id)
+        except ValueError:
+            await callback.answer("Приложение сейчас недоступно", show_alert=True)
+            return
+        if category_id == 0:
+            text, kb = catalog_screen(db, content, settings, callback.from_user.id)
+        else:
+            screen = category_screen(
+                db, content, settings, callback.from_user.id, category_id, page
+            )
+            if screen:
+                text, kb = screen
+            else:
+                text, kb = catalog_screen(db, content, settings, callback.from_user.id)
+        await callback.answer("Добавлено в корзину" if added else "Удалено из корзины")
+        await edit_screen(callback, text, kb)
+
+    # ---------- fallbacks ----------
+
+    @router.callback_query()
+    async def cb_unknown(callback: CallbackQuery) -> None:
+        await callback.answer("Кнопка устарела. Откройте меню заново.", show_alert=True)
+
+    @router.message(StateFilter(None))
+    async def msg_unknown(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        text, kb = start_screen()
+        await message.answer(
+            "Я не понял сообщение. Откройте нужный раздел кнопками ниже.",
+            reply_markup=kb,
+        )
+
+    return router

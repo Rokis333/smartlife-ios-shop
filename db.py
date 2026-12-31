@@ -1,0 +1,911 @@
+from __future__ import annotations
+
+import secrets
+import sqlite3
+import threading
+import uuid
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from utils import to_iso, utcnow
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    emoji TEXT NOT NULL DEFAULT '',
+    sort INTEGER NOT NULL DEFAULT 100
+);
+
+CREATE TABLE IF NOT EXISTS products (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sku TEXT NOT NULL UNIQUE,
+    category_id INTEGER NOT NULL REFERENCES categories(id),
+    name TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT '',
+    ios_min TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    price_rub INTEGER NOT NULL DEFAULT 0 CHECK(price_rub >= 0),
+    install_url TEXT NOT NULL DEFAULT '',
+    masked_name TEXT NOT NULL DEFAULT '',
+    yandex_path TEXT NOT NULL DEFAULT '',
+    bundle_id TEXT NOT NULL DEFAULT '',
+    instruction TEXT NOT NULL DEFAULT '',
+    is_hit INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    sort INTEGER NOT NULL DEFAULT 100,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL DEFAULT '',
+    first_name TEXT NOT NULL DEFAULT '',
+    promo_code TEXT,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cart_items (
+    user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, product_id)
+);
+
+CREATE TABLE IF NOT EXISTS offer_acceptances (
+    user_id INTEGER PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    accepted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS promos (
+    code TEXT PRIMARY KEY,
+    percent INTEGER NOT NULL CHECK(percent BETWEEN 1 AND 99),
+    max_uses INTEGER,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    subtotal INTEGER NOT NULL,
+    discount INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL,
+    promo_code TEXT,
+    payment_id TEXT,
+    payment_url TEXT,
+    created_at TEXT NOT NULL,
+    paid_at TEXT,
+    support_until TEXT,
+    payment_provider TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT 'telegram',
+    public_token TEXT,
+    code_value TEXT,
+    code_requested_at TEXT,
+    code_sent_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS order_items (
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    product_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    price_rub INTEGER NOT NULL,
+    PRIMARY KEY (order_id, product_id)
+);
+
+CREATE TABLE IF NOT EXISTS code_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id, sort, id);
+CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_code_requests ON code_requests(order_id, created_at);
+"""
+
+PRODUCT_FIELDS = {
+    "category_id",
+    "name",
+    "masked_name",
+    "version",
+    "ios_min",
+    "note",
+    "price_rub",
+    "install_url",
+    "yandex_path",
+    "bundle_id",
+    "instruction",
+    "is_hit",
+    "is_active",
+    "sort",
+}
+
+
+@dataclass
+class CartTotals:
+    items: list[sqlite3.Row]
+    subtotal: int
+    discount: int
+    total: int
+    promo_code: str | None
+    promo_percent: int
+
+    @property
+    def count(self) -> int:
+        return len(self.items)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.items
+
+
+class Database:
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._migrate()
+
+    def _migrate(self) -> None:
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            product_columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(products)").fetchall()
+            }
+            for name, ddl in {
+                "masked_name": "TEXT NOT NULL DEFAULT ''",
+                "yandex_path": "TEXT NOT NULL DEFAULT ''",
+                "bundle_id": "TEXT NOT NULL DEFAULT ''",
+            }.items():
+                if name not in product_columns:
+                    self._conn.execute(f"ALTER TABLE products ADD COLUMN {name} {ddl}")
+            order_columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(orders)").fetchall()
+            }
+            for name, ddl in {
+                "payment_provider": "TEXT NOT NULL DEFAULT ''",
+                "platform": "TEXT NOT NULL DEFAULT 'telegram'",
+                "public_token": "TEXT",
+                "code_value": "TEXT",
+                "code_requested_at": "TEXT",
+                "code_sent_at": "TEXT",
+            }.items():
+                if name not in order_columns:
+                    self._conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {ddl}")
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_public_token ON orders(public_token)"
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ---------- users ----------
+
+    def ensure_user(self, user_id: int, username: str = "", first_name: str = "") -> None:
+        now = to_iso(utcnow())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO users(user_id, username, first_name, created_at, last_seen_at)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    first_name = excluded.first_name,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (int(user_id), username or "", first_name or "", now, now),
+            )
+
+    def get_user(self, user_id: int) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM users WHERE user_id = ?", (int(user_id),)).fetchone()
+
+    # ---------- categories ----------
+
+    def get_categories_with_counts(self) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            """
+            SELECT c.*, (
+                SELECT COUNT(*) FROM products p
+                WHERE p.category_id = c.id AND p.is_active = 1
+            ) AS product_count
+            FROM categories c
+            ORDER BY c.sort, c.id
+            """
+        ).fetchall()
+
+    def get_category(self, category_id: int) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM categories WHERE id = ?", (int(category_id),)).fetchone()
+
+    def get_or_create_category(self, title: str) -> int:
+        clean = " ".join(str(title or "").split()).strip()
+        if not clean:
+            raise ValueError("Пустое название категории")
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT id FROM categories WHERE lower(title) = lower(?)", (clean,)
+            ).fetchone()
+            if row:
+                return int(row["id"])
+            slug = "cat-" + uuid.uuid4().hex[:8]
+            cur = self._conn.execute(
+                "INSERT INTO categories(slug, title, emoji, sort) VALUES(?, ?, '', "
+                "(SELECT COALESCE(MAX(sort), 0) + 10 FROM categories))",
+                (slug, clean[:80]),
+            )
+            return int(cur.lastrowid)
+
+    # ---------- catalog import ----------
+
+    def import_catalog(self, payload: dict[str, Any]) -> tuple[int, int]:
+        categories = payload.get("categories") or []
+        products = payload.get("products") or []
+        now = to_iso(utcnow())
+        with self._lock, self._conn:
+            slug_to_id: dict[str, int] = {}
+            for category in categories:
+                slug = str(category.get("slug") or "").strip()
+                title = str(category.get("title") or "").strip()
+                if not slug or not title:
+                    raise ValueError("У категории должны быть поля slug и title")
+                self._conn.execute(
+                    """
+                    INSERT INTO categories(slug, title, emoji, sort) VALUES(?, ?, ?, ?)
+                    ON CONFLICT(slug) DO UPDATE SET
+                        title = excluded.title, emoji = excluded.emoji, sort = excluded.sort
+                    """,
+                    (slug, title, str(category.get("emoji") or ""), int(category.get("sort") or 100)),
+                )
+                row = self._conn.execute("SELECT id FROM categories WHERE slug = ?", (slug,)).fetchone()
+                slug_to_id[slug] = int(row["id"])
+            count = 0
+            for product in products:
+                sku = str(product.get("sku") or "").strip()
+                name = str(product.get("name") or "").strip()
+                if not sku or not name:
+                    raise ValueError("У товара должны быть поля sku и name")
+                category_slug = str(product.get("category") or "").strip()
+                category_id = slug_to_id.get(category_slug)
+                if category_id is None:
+                    row = self._conn.execute(
+                        "SELECT id FROM categories WHERE slug = ?", (category_slug,)
+                    ).fetchone()
+                    if not row:
+                        raise ValueError(f"Товар {sku}: категория {category_slug!r} не найдена")
+                    category_id = int(row["id"])
+                price = int(product.get("price_rub") or 0)
+                if price < 0:
+                    raise ValueError(f"Товар {sku}: цена не может быть отрицательной")
+                self._conn.execute(
+                    """
+                    INSERT INTO products(
+                        sku, category_id, name, masked_name, version, ios_min, note, price_rub,
+                        install_url, yandex_path, bundle_id, instruction, is_hit, is_active, sort, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(sku) DO UPDATE SET
+                        category_id = excluded.category_id,
+                        name = excluded.name,
+                        masked_name = excluded.masked_name,
+                        version = excluded.version,
+                        ios_min = excluded.ios_min,
+                        note = excluded.note,
+                        price_rub = excluded.price_rub,
+                        install_url = excluded.install_url,
+                        yandex_path = excluded.yandex_path,
+                        bundle_id = excluded.bundle_id,
+                        instruction = excluded.instruction,
+                        is_hit = excluded.is_hit,
+                        is_active = excluded.is_active,
+                        sort = excluded.sort
+                    """,
+                    (
+                        sku,
+                        category_id,
+                        name,
+                        str(product.get("masked_name") or ""),
+                        str(product.get("version") or ""),
+                        str(product.get("ios_min") or product.get("ios") or ""),
+                        str(product.get("note") or ""),
+                        price,
+                        str(product.get("install_url") or ""),
+                        str(product.get("yandex_path") or ""),
+                        str(product.get("bundle_id") or ""),
+                        str(product.get("instruction") or ""),
+                        int(bool(product.get("is_hit"))),
+                        int(bool(product.get("is_active", True))),
+                        int(product.get("sort") or 100),
+                        now,
+                    ),
+                )
+                count += 1
+            listed_skus = [
+                str(item.get("sku") or "").strip()
+                for item in products
+                if str(item.get("sku") or "").strip()
+            ]
+            if listed_skus:
+                placeholders = ",".join("?" for _ in listed_skus)
+                self._conn.execute(
+                    f"UPDATE products SET is_active = 0 "
+                    f"WHERE is_active = 1 AND sku NOT IN ({placeholders})",
+                    listed_skus,
+                )
+            else:
+                self._conn.execute("UPDATE products SET is_active = 0 WHERE is_active = 1")
+            return len(categories), count
+
+    # ---------- products ----------
+
+    def create_product(
+        self,
+        *,
+        category_id: int,
+        name: str,
+        price_rub: int,
+        install_url: str,
+        instruction: str,
+        version: str = "",
+        ios_min: str = "",
+        note: str = "",
+        masked_name: str = "",
+        yandex_path: str = "",
+        bundle_id: str = "",
+        is_hit: bool = False,
+        sort: int = 100,
+    ) -> int:
+        sku = "p-" + uuid.uuid4().hex[:10]
+        now = to_iso(utcnow())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO products(
+                    sku, category_id, name, masked_name, version, ios_min, note, price_rub,
+                    install_url, yandex_path, bundle_id, instruction, is_hit, is_active, sort, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    sku,
+                    int(category_id),
+                    name,
+                    masked_name,
+                    version,
+                    ios_min,
+                    note,
+                    int(price_rub),
+                    install_url,
+                    yandex_path,
+                    bundle_id,
+                    instruction,
+                    int(bool(is_hit)),
+                    int(sort),
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_product(self, product_id: int) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM products WHERE id = ?", (int(product_id),)).fetchone()
+
+    def list_hits(self, limit: int = 4) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM products WHERE is_active = 1 AND is_hit = 1 ORDER BY sort, id LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+
+    def count_products(self, category_id: int | None = None, active_only: bool = True) -> int:
+        sql = "SELECT COUNT(*) FROM products WHERE 1 = 1"
+        params: list[Any] = []
+        if category_id is not None:
+            sql += " AND category_id = ?"
+            params.append(int(category_id))
+        if active_only:
+            sql += " AND is_active = 1"
+        return int(self._conn.execute(sql, params).fetchone()[0])
+
+    def list_products(
+        self,
+        category_id: int | None = None,
+        *,
+        active_only: bool = True,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM products WHERE 1 = 1"
+        params: list[Any] = []
+        if category_id is not None:
+            sql += " AND category_id = ?"
+            params.append(int(category_id))
+        if active_only:
+            sql += " AND is_active = 1"
+        sql += " ORDER BY sort, id"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([int(limit), int(offset)])
+        return self._conn.execute(sql, params).fetchall()
+
+    def update_product(self, product_id: int, **fields: Any) -> bool:
+        unknown = set(fields) - PRODUCT_FIELDS
+        if unknown:
+            raise ValueError(f"Неизвестные поля товара: {', '.join(sorted(unknown))}")
+        if not fields:
+            return False
+        assignments = []
+        params: list[Any] = []
+        for key, value in fields.items():
+            assignments.append(f"{key} = ?")
+            params.append(int(bool(value)) if key in ("is_hit", "is_active") else value)
+        params.append(int(product_id))
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                f"UPDATE products SET {', '.join(assignments)} WHERE id = ?", params
+            )
+            return cur.rowcount > 0
+
+    # ---------- cart ----------
+
+    def toggle_cart(self, user_id: int, product_id: int) -> bool:
+        """Returns True if the product was added, False if it was removed."""
+        with self._lock, self._conn:
+            exists = self._conn.execute(
+                "SELECT 1 FROM cart_items WHERE user_id = ? AND product_id = ?",
+                (int(user_id), int(product_id)),
+            ).fetchone()
+            if exists:
+                self._conn.execute(
+                    "DELETE FROM cart_items WHERE user_id = ? AND product_id = ?",
+                    (int(user_id), int(product_id)),
+                )
+                return False
+            product = self._conn.execute(
+                "SELECT id FROM products WHERE id = ? AND is_active = 1", (int(product_id),)
+            ).fetchone()
+            if not product:
+                raise ValueError("Товар недоступен")
+            self._conn.execute(
+                "INSERT INTO cart_items(user_id, product_id, added_at) VALUES(?, ?, ?)",
+                (int(user_id), int(product_id), to_iso(utcnow())),
+            )
+            return True
+
+    def remove_from_cart(self, user_id: int, product_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM cart_items WHERE user_id = ? AND product_id = ?",
+                (int(user_id), int(product_id)),
+            )
+            return cur.rowcount > 0
+
+    def clear_cart(self, user_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM cart_items WHERE user_id = ?", (int(user_id),))
+
+    def get_cart_product_ids(self, user_id: int) -> set[int]:
+        rows = self._conn.execute(
+            "SELECT product_id FROM cart_items WHERE user_id = ?", (int(user_id),)
+        ).fetchall()
+        return {int(row["product_id"]) for row in rows}
+
+    def get_cart_items(self, user_id: int) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            """
+            SELECT p.*, c.title AS category_title, c.emoji AS category_emoji
+            FROM cart_items ci
+            JOIN products p ON p.id = ci.product_id
+            JOIN categories c ON c.id = p.category_id
+            WHERE ci.user_id = ? AND p.is_active = 1
+            ORDER BY p.sort, p.id
+            """,
+            (int(user_id),),
+        ).fetchall()
+
+    # ---------- promos ----------
+
+    def upsert_promo(
+        self, code: str, percent: int, max_uses: int | None = None, is_active: bool = True
+    ) -> str:
+        clean = " ".join(str(code or "").split()).upper()
+        if not clean:
+            raise ValueError("Пустой промокод")
+        percent = int(percent)
+        if percent < 1 or percent > 99:
+            raise ValueError("Скидка должна быть от 1 до 99 процентов")
+        if max_uses is not None and int(max_uses) < 1:
+            raise ValueError("Лимит использований должен быть положительным")
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO promos(code, percent, max_uses, used_count, is_active, created_at)
+                VALUES(?, ?, ?, 0, ?, ?)
+                ON CONFLICT(code) DO UPDATE SET
+                    percent = excluded.percent,
+                    max_uses = excluded.max_uses,
+                    is_active = excluded.is_active
+                """,
+                (
+                    clean,
+                    percent,
+                    int(max_uses) if max_uses is not None else None,
+                    int(bool(is_active)),
+                    to_iso(utcnow()),
+                ),
+            )
+            return clean
+
+    def get_promo(self, code: str) -> sqlite3.Row | None:
+        clean = " ".join(str(code or "").split()).upper()
+        return self._conn.execute("SELECT * FROM promos WHERE code = ?", (clean,)).fetchone()
+
+    def set_user_promo(self, user_id: int, code: str | None) -> None:
+        clean = " ".join(str(code or "").split()).upper() or None
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE users SET promo_code = ? WHERE user_id = ?", (clean, int(user_id))
+            )
+
+    def get_active_promo_for_user(self, user_id: int) -> sqlite3.Row | None:
+        row = self._conn.execute(
+            """
+            SELECT p.* FROM users u
+            JOIN promos p ON p.code = u.promo_code
+            WHERE u.user_id = ?
+            """,
+            (int(user_id),),
+        ).fetchone()
+        if not row:
+            return None
+        if not row["is_active"]:
+            return None
+        if row["max_uses"] is not None and int(row["used_count"]) >= int(row["max_uses"]):
+            return None
+        return row
+
+    # ---------- offer acceptance ----------
+
+    def is_offer_accepted(self, user_id: int) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM offer_acceptances WHERE user_id = ?", (int(user_id),)
+        ).fetchone()
+        return bool(row)
+
+    def toggle_offer(self, user_id: int) -> bool:
+        with self._lock, self._conn:
+            exists = self._conn.execute(
+                "SELECT 1 FROM offer_acceptances WHERE user_id = ?", (int(user_id),)
+            ).fetchone()
+            if exists:
+                self._conn.execute(
+                    "DELETE FROM offer_acceptances WHERE user_id = ?", (int(user_id),)
+                )
+                return False
+            self._conn.execute(
+                "INSERT INTO offer_acceptances(user_id, accepted_at) VALUES(?, ?)",
+                (int(user_id), to_iso(utcnow())),
+            )
+            return True
+
+    def clear_offer(self, user_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM offer_acceptances WHERE user_id = ?", (int(user_id),)
+            )
+
+    # ---------- cart totals ----------
+
+    def calc_cart(self, user_id: int) -> CartTotals:
+        items = self.get_cart_items(user_id)
+        subtotal = sum(int(item["price_rub"]) for item in items)
+        promo = self.get_active_promo_for_user(user_id)
+        percent = int(promo["percent"]) if promo else 0
+        discount = (subtotal * percent) // 100 if percent else 0
+        return CartTotals(
+            items=items,
+            subtotal=subtotal,
+            discount=discount,
+            total=subtotal - discount,
+            promo_code=str(promo["code"]) if promo else None,
+            promo_percent=percent,
+        )
+
+    # ---------- orders ----------
+
+    def create_order_from_cart(
+        self,
+        user_id: int,
+        *,
+        clear_cart: bool = True,
+        clear_offer: bool = True,
+        platform: str = "telegram",
+    ) -> int:
+        now = to_iso(utcnow())
+        with self._lock, self._conn:
+            items = self._conn.execute(
+                """
+                SELECT p.* FROM cart_items ci
+                JOIN products p ON p.id = ci.product_id
+                WHERE ci.user_id = ? AND p.is_active = 1
+                ORDER BY p.sort, p.id
+                """,
+                (int(user_id),),
+            ).fetchall()
+            if not items:
+                raise ValueError("Корзина пуста")
+            subtotal = sum(int(item["price_rub"]) for item in items)
+            promo = self._conn.execute(
+                """
+                SELECT p.* FROM users u JOIN promos p ON p.code = u.promo_code
+                WHERE u.user_id = ?
+                """,
+                (int(user_id),),
+            ).fetchone()
+            if promo and (
+                not promo["is_active"]
+                or (promo["max_uses"] is not None and int(promo["used_count"]) >= int(promo["max_uses"]))
+            ):
+                promo = None
+            percent = int(promo["percent"]) if promo else 0
+            discount = (subtotal * percent) // 100 if percent else 0
+            total = subtotal - discount
+            cur = self._conn.execute(
+                """
+                INSERT INTO orders(user_id, status, subtotal, discount, total, promo_code, created_at, platform)
+                VALUES(?, 'pending', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(user_id),
+                    subtotal,
+                    discount,
+                    total,
+                    str(promo["code"]) if promo else None,
+                    now,
+                    platform,
+                ),
+            )
+            order_id = int(cur.lastrowid)
+            self._conn.executemany(
+                "INSERT INTO order_items(order_id, product_id, name, price_rub) VALUES(?, ?, ?, ?)",
+                [(order_id, int(item["id"]), item["name"], int(item["price_rub"])) for item in items],
+            )
+            if clear_cart:
+                self._conn.execute("DELETE FROM cart_items WHERE user_id = ?", (int(user_id),))
+            if clear_offer:
+                self._conn.execute(
+                    "DELETE FROM offer_acceptances WHERE user_id = ?", (int(user_id),)
+                )
+            return order_id
+
+    def set_order_payment(
+        self,
+        order_id: int,
+        payment_id: str | None,
+        payment_url: str | None,
+        provider: str | None = None,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE orders
+                SET payment_id = COALESCE(?, payment_id),
+                    payment_url = COALESCE(?, payment_url),
+                    payment_provider = COALESCE(?, payment_provider)
+                WHERE id = ?
+                """,
+                (payment_id, payment_url, provider, int(order_id)),
+            )
+
+    def get_order(self, order_id: int) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM orders WHERE id = ?", (int(order_id),)).fetchone()
+
+    def get_order_by_public_token(self, token: str) -> sqlite3.Row | None:
+        clean = str(token or "").strip()
+        if not clean:
+            return None
+        return self._conn.execute(
+            "SELECT * FROM orders WHERE public_token = ?", (clean,)
+        ).fetchone()
+
+    def ensure_public_token(self, order_id: int) -> str:
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT public_token FROM orders WHERE id = ?", (int(order_id),)
+            ).fetchone()
+            if not row:
+                return ""
+            token = str(row["public_token"] or "").strip()
+            if token:
+                return token
+            for _ in range(5):
+                token = "ord_" + secrets.token_urlsafe(9).replace("-", "").replace("_", "")
+                exists = self._conn.execute(
+                    "SELECT 1 FROM orders WHERE public_token = ?", (token,)
+                ).fetchone()
+                if not exists:
+                    break
+            self._conn.execute(
+                "UPDATE orders SET public_token = ? WHERE id = ?", (token, int(order_id))
+            )
+            return token
+
+    def mark_code_requested(self, order_id: int) -> None:
+        now = to_iso(utcnow())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE orders
+                SET code_requested_at = ?, code_value = NULL, code_sent_at = NULL
+                WHERE id = ?
+                """,
+                (now, int(order_id)),
+            )
+
+    def set_order_code(self, order_id: int, code: str) -> bool:
+        clean = "".join(str(code or "").split())
+        if not clean:
+            return False
+        now = to_iso(utcnow())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE orders SET code_value = ?, code_sent_at = ? WHERE id = ?",
+                (clean[:32], now, int(order_id)),
+            )
+            return cur.rowcount > 0
+
+    def get_order_items(self, order_id: int) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            """
+            SELECT oi.product_id, oi.name, oi.price_rub,
+                   p.sku, p.version, p.ios_min, p.note, p.masked_name,
+                   p.install_url, p.yandex_path, p.bundle_id, p.instruction,
+                   p.is_active, p.category_id
+            FROM order_items oi
+            LEFT JOIN products p ON p.id = oi.product_id
+            WHERE oi.order_id = ?
+            ORDER BY oi.rowid
+            """,
+            (int(order_id),),
+        ).fetchall()
+
+    def mark_order_paid(
+        self, order_id: int, support_days: int = 14, payment_id: str | None = None
+    ) -> bool:
+        with self._lock, self._conn:
+            order = self._conn.execute("SELECT * FROM orders WHERE id = ?", (int(order_id),)).fetchone()
+            if not order or order["status"] != "pending":
+                return False
+            now = utcnow()
+            cur = self._conn.execute(
+                """
+                UPDATE orders
+                SET status = 'paid', paid_at = ?, support_until = ?, payment_id = COALESCE(?, payment_id)
+                WHERE id = ? AND status = 'pending'
+                """,
+                (
+                    to_iso(now),
+                    to_iso(now + timedelta(days=int(support_days))),
+                    payment_id,
+                    int(order_id),
+                ),
+            )
+            if cur.rowcount == 0:
+                return False
+            if order["promo_code"]:
+                self._conn.execute(
+                    "UPDATE promos SET used_count = used_count + 1 WHERE code = ?",
+                    (order["promo_code"],),
+                )
+            return True
+
+    def cancel_order(self, order_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE orders SET status = 'canceled' WHERE id = ? AND status = 'pending'",
+                (int(order_id),),
+            )
+            return cur.rowcount > 0
+
+    def get_user_orders(self, user_id: int, limit: int = 10, offset: int = 0) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (int(user_id), int(limit), int(offset)),
+        ).fetchall()
+
+    def count_user_orders(self, user_id: int) -> int:
+        return int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM orders WHERE user_id = ?", (int(user_id),)
+            ).fetchone()[0]
+        )
+
+    def get_recent_orders(self, limit: int = 8, offset: int = 0) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            """
+            SELECT o.*, u.username, u.first_name
+            FROM orders o LEFT JOIN users u ON u.user_id = o.user_id
+            ORDER BY o.id DESC LIMIT ? OFFSET ?
+            """,
+            (int(limit), int(offset)),
+        ).fetchall()
+
+    def count_orders(self) -> int:
+        return int(self._conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
+
+    def get_pending_payment_orders(self, max_age_hours: int = 48) -> list[sqlite3.Row]:
+        cutoff = to_iso(utcnow() - timedelta(hours=int(max_age_hours)))
+        return self._conn.execute(
+            """
+            SELECT * FROM orders
+            WHERE status = 'pending' AND payment_id IS NOT NULL AND created_at >= ?
+            ORDER BY id
+            """,
+            (cutoff,),
+        ).fetchall()
+
+    def add_code_request(self, order_id: int, user_id: int, max_per_hour: int = 5) -> bool:
+        now = utcnow()
+        cutoff = to_iso(now - timedelta(hours=1))
+        with self._lock, self._conn:
+            count = self._conn.execute(
+                "SELECT COUNT(*) FROM code_requests WHERE order_id = ? AND created_at >= ?",
+                (int(order_id), cutoff),
+            ).fetchone()[0]
+            if int(count) >= int(max_per_hour):
+                return False
+            self._conn.execute(
+                "INSERT INTO code_requests(order_id, user_id, created_at) VALUES(?, ?, ?)",
+                (int(order_id), int(user_id), to_iso(now)),
+            )
+            return True
+
+    # ---------- stats ----------
+
+    def get_user_stats(self, user_id: int) -> dict[str, int]:
+        now = to_iso(utcnow())
+        paid = self._conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(total), 0) AS spent FROM orders "
+            "WHERE user_id = ? AND status = 'paid'",
+            (int(user_id),),
+        ).fetchone()
+        active = self._conn.execute(
+            """
+            SELECT COUNT(*) FROM orders o JOIN order_items oi ON oi.order_id = o.id
+            WHERE o.user_id = ? AND o.status = 'paid' AND o.support_until >= ?
+            """,
+            (int(user_id), now),
+        ).fetchone()[0]
+        return {
+            "paid_orders": int(paid["cnt"]),
+            "spent": int(paid["spent"]),
+            "active_links": int(active),
+        }
+
+    def get_stats(self) -> dict[str, int]:
+        users = int(self._conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        products = int(self._conn.execute("SELECT COUNT(*) FROM products WHERE is_active = 1").fetchone()[0])
+        paid = self._conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(total), 0) AS revenue FROM orders WHERE status = 'paid'"
+        ).fetchone()
+        pending = int(
+            self._conn.execute("SELECT COUNT(*) FROM orders WHERE status = 'pending'").fetchone()[0]
+        )
+        total = int(self._conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
+        return {
+            "users": users,
+            "products": products,
+            "orders_total": total,
+            "paid_orders": int(paid["cnt"]),
+            "revenue": int(paid["revenue"]),
+            "pending_orders": pending,
+        }

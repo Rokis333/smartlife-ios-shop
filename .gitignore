@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+*.log
+*.err
+*.pid
+.bot-local.pid
+data/shop.db
+data/shop.db-*
+data/*.db
+data/*.db-*
+*.zip
