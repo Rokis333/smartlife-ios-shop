@@ -6,6 +6,7 @@ import pytest
 from config import Content, Settings
 from db import Database
 from screens import (
+    btn,
     cart_screen,
     catalog_screen,
     category_screen,
@@ -15,7 +16,7 @@ from screens import (
     payment_pending_screen,
     profile_screen,
 )
-from services import build_item_messages, summary_text
+from services import build_item_messages, summary_kb, summary_text
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,7 +51,32 @@ def test_main_menu_buttons(content):
     labels = [b.text for b in buttons]
     assert any("Каталог" in label for label in labels)
     assert any("Корзина" in label for label in labels)
+    assert all(b.style == "primary" for b in buttons)
     assert all(len(b.callback_data.encode("utf-8")) <= 64 for b in buttons if b.callback_data)
+
+
+def test_inline_button_colors(db, content, settings):
+    assert btn("🛍 Каталог", "catalog").style == "primary"
+    assert btn("📱 Открыть QR / СБП", "pay").style == "success"
+    assert btn("✖️ Отмена", "cancel").style == "danger"
+    assert btn("1 / 3", "noop").style is None
+    assert all(button.style == "primary" for button in all_buttons(summary_kb()))
+
+    db.ensure_user(1, "tester", "Тест")
+    product = db.list_products(active_only=True)[0]
+    db.toggle_cart(1, int(product["id"]))
+    db.toggle_offer(1)
+    _, kb = cart_screen(
+        db,
+        content,
+        settings,
+        1,
+        payment_methods=[("telegram_stars", "⭐ Оплатить звёздами")],
+    )
+    buttons = all_buttons(kb)
+    assert any(b.style == "danger" and b.text.startswith("❌ Убрать") for b in buttons)
+    assert any(b.style == "success" and "Оплатить" in b.text for b in buttons)
+    assert any(b.style == "primary" and "Главное меню" in b.text for b in buttons)
 
 
 def test_catalog_and_category_screens(db, content, settings):

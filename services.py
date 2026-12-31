@@ -45,10 +45,10 @@ def summary_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="📦 Мои заказы", callback_data="orders"),
-                InlineKeyboardButton(text="🛍 Каталог", callback_data="catalog"),
+                InlineKeyboardButton(text="📦 Мои заказы", callback_data="orders", style="primary"),
+                InlineKeyboardButton(text="🛍 Каталог", callback_data="catalog", style="primary"),
             ],
-            [InlineKeyboardButton(text="💬 Поддержка", callback_data="support")],
+            [InlineKeyboardButton(text="💬 Поддержка", callback_data="support", style="primary")],
         ]
     )
 
@@ -78,11 +78,15 @@ def build_item_messages(
 
     buttons: list[list[InlineKeyboardButton]] = []
     if has_url:
-        buttons.append([InlineKeyboardButton(text="⬇️ Открыть ссылку", url=url)])
+        buttons.append(
+            [InlineKeyboardButton(text="⬇️ Открыть ссылку", url=url, style="success")]
+        )
     buttons.append(
         [
             InlineKeyboardButton(
-                text="📨 Я отправил(а) код", callback_data=f"order:code:{int(order_id)}"
+                text="📨 Я отправил(а) код",
+                callback_data=f"order:code:{int(order_id)}",
+                style="primary",
             )
         ]
     )
@@ -155,10 +159,10 @@ async def _send_order_page_message(
     url = public_order_url(settings, token)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📲 Открыть заказ и установить", url=url)],
+            [InlineKeyboardButton(text="📲 Открыть заказ и установить", url=url, style="success")],
             [
-                InlineKeyboardButton(text="📦 Мои заказы", callback_data="orders"),
-                InlineKeyboardButton(text="🏠 Меню", callback_data="menu"),
+                InlineKeyboardButton(text="📦 Мои заказы", callback_data="orders", style="primary"),
+                InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
             ],
         ]
     )

@@ -35,10 +35,66 @@ def order_status_label(status: str) -> str:
     return STATUS_LABELS.get(status, status)
 
 
-def btn(text: str, callback_data: str | None = None, url: str | None = None) -> InlineKeyboardButton:
+BUTTON_STYLES = {"primary", "success", "danger"}
+
+
+def _auto_button_style(text: str, callback_data: str | None = None) -> str | None:
+    if callback_data == "noop":
+        return None
+    label = (text or "").lower()
+    if any(
+        marker in label
+        for marker in (
+            "❌",
+            "✖️",
+            "🧹",
+            "очистить",
+            "убрать",
+            "удалить",
+            "отменить",
+            "отмена",
+        )
+    ):
+        return "danger"
+    if any(
+        marker in label
+        for marker in (
+            "✅",
+            "⭐",
+            "оплат",
+            "получ",
+            "присл",
+            "отправ",
+            "ссылк",
+            "открыть",
+            "добавить",
+            "готово",
+            "подтверд",
+            "принима",
+            "установ",
+            "qr",
+            "cryptobot",
+        )
+    ):
+        return "success"
+    return "primary"
+
+
+def btn(
+    text: str,
+    callback_data: str | None = None,
+    url: str | None = None,
+    style: str | None = None,
+) -> InlineKeyboardButton:
+    button_style = style if style is not None else _auto_button_style(text, callback_data)
+    kwargs: dict = {"text": text}
+    if button_style in BUTTON_STYLES:
+        kwargs["style"] = button_style
     if url:
-        return InlineKeyboardButton(text=text, url=url)
-    return InlineKeyboardButton(text=text, callback_data=callback_data)
+        kwargs["url"] = url
+    else:
+        kwargs["callback_data"] = callback_data
+    return InlineKeyboardButton(**kwargs)
 
 
 def price_label(price_rub: int) -> str:

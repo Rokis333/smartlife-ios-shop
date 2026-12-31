@@ -93,7 +93,15 @@ def build_admin_router(
 
     def cancel_kb() -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="✖️ Отмена", callback_data="adm:add:cancel")]]
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="✖️ Отмена",
+                        callback_data="adm:add:cancel",
+                        style="danger",
+                    )
+                ]
+            ]
         )
 
     async def apply_code_to_request(message: Message, request_id: int, raw_code: str) -> None:
@@ -460,10 +468,24 @@ def build_admin_router(
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
-                        InlineKeyboardButton(text="⭐ В «Хиты»", callback_data="adm:add:hit:1"),
-                        InlineKeyboardButton(text="Обычный товар", callback_data="adm:add:hit:0"),
+                        InlineKeyboardButton(
+                            text="⭐ В «Хиты»",
+                            callback_data="adm:add:hit:1",
+                            style="success",
+                        ),
+                        InlineKeyboardButton(
+                            text="Обычный товар",
+                            callback_data="adm:add:hit:0",
+                            style="primary",
+                        ),
                     ],
-                    [InlineKeyboardButton(text="✖️ Отмена", callback_data="adm:add:cancel")],
+                    [
+                        InlineKeyboardButton(
+                            text="✖️ Отмена",
+                            callback_data="adm:add:cancel",
+                            style="danger",
+                        )
+                    ],
                 ]
             ),
         )
