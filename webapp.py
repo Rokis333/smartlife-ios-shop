@@ -167,6 +167,32 @@ a { color:var(--accent-2); }
 }
 .btn.small { min-height:38px; padding:8px 14px; font-size:13px; border-radius:10px; }
 .btn[disabled] { opacity:.55; cursor:default; }
+.btn.copy-btn { -webkit-tap-highlight-color:transparent; touch-action:manipulation; }
+.btn.copy-btn:active { transform:translateY(1px) scale(.96); }
+.btn.copy-btn.copied {
+  background:linear-gradient(135deg,#15803d,#22c55e); border-color:rgba(134,239,172,.85);
+  color:#fff; box-shadow:0 0 0 4px rgba(34,197,94,.2), 0 8px 24px rgba(22,163,74,.35);
+  animation:copyPop .32s ease;
+}
+.btn.copy-btn.copy-error {
+  background:linear-gradient(135deg,#991b1b,#dc2626); border-color:rgba(252,165,165,.8);
+  animation:copyPop .32s ease;
+}
+@keyframes copyPop {
+  0% { transform:scale(1); }
+  45% { transform:scale(1.07); }
+  100% { transform:scale(1); }
+}
+.toast {
+  position:fixed; left:50%; bottom:86px; z-index:120; max-width:calc(100vw - 32px);
+  transform:translate(-50%,14px); opacity:0; pointer-events:none;
+  padding:11px 18px; border-radius:999px; font-size:14px; font-weight:700;
+  color:#dcfce7; background:rgba(8,20,16,.96); border:1px solid rgba(74,222,128,.65);
+  box-shadow:0 14px 40px rgba(0,0,0,.45);
+  transition:opacity .2s ease, transform .2s ease;
+}
+.toast.show { opacity:1; transform:translate(-50%,0); }
+.toast.error { color:#fee2e2; border-color:rgba(248,113,113,.65); background:rgba(32,10,10,.96); }
 .step-block { padding:24px 0; border-top:1px solid var(--line); }
 .step-block:first-of-type { border-top:none; padding-top:0; }
 .step-head { display:flex; gap:14px; align-items:flex-start; }
@@ -641,15 +667,15 @@ def _order_page(
                 f'<div class="cred-account-title">{prefix}{_e(", ".join(labels), quote_attr=False)}</div>'
                 '<div class="cred-box"><label>Apple ID (логин)</label><div class="cred-row">'
                 f'<input id="apple-login-{index}" type="text" value="{_e(acct_login)}" readonly>'
-                f'<button type="button" class="btn ghost small" onclick="copyValue(\'apple-login-{index}\')">Скопировать</button>'
+                f'<button type="button" class="btn ghost small copy-btn" onclick="copyValue(\'apple-login-{index}\', this, \'Apple ID скопирован\')">Скопировать</button>'
                 '</div></div>'
             )
             if acct_password:
                 blocks.append(
                     '<div class="cred-box"><label>Пароль</label><div class="cred-row">'
                     f'<input id="apple-password-{index}" type="password" value="{_e(acct_password)}" readonly>'
-                    f'<button type="button" class="btn ghost small" onclick="togglePassword(\'apple-password-{index}\')">👁️</button>'
-                    f'<button type="button" class="btn ghost small" onclick="copyValue(\'apple-password-{index}\')">Скопировать</button>'
+                    f'<button type="button" class="btn ghost small" onclick="togglePassword(\'apple-password-{index}\', this)">👁️</button>'
+                    f'<button type="button" class="btn ghost small copy-btn" onclick="copyValue(\'apple-password-{index}\', this, \'Пароль скопирован\')">Скопировать</button>'
                     '</div></div>'
                 )
         credential_html = "".join(blocks)
@@ -784,19 +810,65 @@ def _order_page(
     script = """<script>
 const ORDER_TOKEN = __ORDER_TOKEN__;
 const ORDER_URL = __ORDER_URL__;
-function copyValue(id) {
+function showToast(message, isError) {
+  let toast = document.getElementById('copy-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'copy-toast';
+    toast.className = 'toast';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    document.body.appendChild(toast);
+  }
+  toast.textContent = message;
+  toast.classList.toggle('error', !!isError);
+  toast.classList.add('show');
+  clearTimeout(toast._hideTimer);
+  toast._hideTimer = setTimeout(function(){ toast.classList.remove('show'); }, 1900);
+}
+async function copyValue(id, btn, successMessage) {
   const el = document.getElementById(id);
   if (!el) return;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(el.value).catch(function(){});
-  } else {
-    el.select(); document.execCommand('copy');
+  let ok = false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(el.value);
+      ok = true;
+    }
+  } catch (e) {}
+  if (!ok) {
+    try {
+      const wasReadonly = el.readOnly;
+      el.focus();
+      el.readOnly = false;
+      el.select();
+      el.setSelectionRange(0, el.value.length);
+      ok = document.execCommand('copy');
+      el.readOnly = wasReadonly;
+    } catch (e) { ok = false; }
   }
+  if (btn) {
+    if (!btn.dataset.originalText) btn.dataset.originalText = btn.textContent;
+    clearTimeout(btn._copyTimer);
+    btn.classList.remove('copied', 'copy-error');
+    void btn.offsetWidth;
+    btn.classList.add(ok ? 'copied' : 'copy-error');
+    btn.textContent = ok ? '✓ Скопировано' : 'Не вышло';
+    btn._copyTimer = setTimeout(function(){
+      btn.classList.remove('copied', 'copy-error');
+      btn.textContent = btn.dataset.originalText || 'Скопировать';
+    }, 1800);
+  }
+  if (navigator.vibrate) {
+    try { navigator.vibrate(ok ? 12 : [30, 30, 30]); } catch (e) {}
+  }
+  showToast(ok ? (successMessage || 'Скопировано') : 'Не удалось скопировать. Выделите и скопируйте вручную.', !ok);
 }
-function togglePassword(id) {
+function togglePassword(id, btn) {
   const el = document.getElementById(id || 'apple-password');
   if (!el) return;
   el.type = el.type === 'password' ? 'text' : 'password';
+  if (btn) btn.textContent = el.type === 'password' ? '👁️' : '🙈';
 }
 function showCode(code) {
   const el = document.getElementById('code-value');
