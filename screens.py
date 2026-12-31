@@ -74,8 +74,6 @@ def _auto_button_style(text: str, callback_data: str | None = None) -> str | Non
             "установ",
             "qr",
             "cryptobot",
-            "каталог",
-            "корзина",
         )
     ):
         return "success"
@@ -103,106 +101,34 @@ def price_label(price_rub: int) -> str:
     return "бесплатно" if int(price_rub) == 0 else money(price_rub)
 
 
-# Telegram Bot API поддерживает только primary/success/danger/без цвета.
-# Для остальных оттенков используем цветной эмодзи-маркер и бесцветную кнопку.
-CATEGORY_COLOR_CONFIG = {
-    "banks": ("none", "🟡"),
-    "russian": ("success", ""),
-    "foreign": ("none", "🟣"),
-}
-
-PRODUCT_COLOR_CONFIG = {
-    "max": ("none", "🟣"),
-    "sber": ("success", ""),
-    "vk": ("primary", ""),
-    "ok": ("none", "🟠"),
-    "avito": ("success", ""),
-    "mailru": ("none", "⚪"),
-}
-
-PAYMENT_BUTTON_STYLES = {
-    "platega_qr": "success",
-    "platega_card": "success",
-    "telegram_stars": "none",
-    "cryptobot": "none",
-    "free": "success",
-}
-
-
-def category_color(slug: str, title: str = "") -> tuple[str, str]:
-    key = (slug or "").strip().lower()
-    if key in CATEGORY_COLOR_CONFIG:
-        return CATEGORY_COLOR_CONFIG[key]
-    label = (title or "").lower()
-    if "банк" in label:
-        return "none", "🟡"
-    if "росси" in label:
-        return "success", ""
-    if "зарубеж" in label:
-        return "none", "🟣"
-    return "primary", ""
-
-
-def product_color(sku: str, category_slug: str) -> tuple[str, str]:
-    key = (sku or "").strip().lower()
-    if key in PRODUCT_COLOR_CONFIG:
-        return PRODUCT_COLOR_CONFIG[key]
-    return category_color(category_slug)
-
-
-def product_button(
-    product,
-    callback_data: str,
-    category_slug: str,
-    in_cart: bool,
-) -> InlineKeyboardButton:
-    if in_cart:
-        style = "success"
-        label = f"✅ {truncate(product['name'], 40)} · {price_label(product['price_rub'])}"
-    else:
-        style, prefix = product_color(str(product["sku"] or ""), category_slug)
-        color_prefix = f"{prefix} " if prefix else ""
-        label = (
-            f"{color_prefix}{truncate(product['name'], 40)} · "
-            f"{price_label(product['price_rub'])}"
-        )
-    return btn(label, callback_data, style=style)
-
-
 def main_inline_kb(content: Content) -> InlineKeyboardMarkup:
     rows = [
-        [btn("🛍 Каталог", "catalog", style="success")],
+        [btn("🛍 Каталог", "catalog")],
         [
-            btn("🧺 Корзина", "cart", style="success"),
-            btn("👤 Профиль", "profile", style="none"),
-            btn("💬 Поддержка", "support", style="danger"),
+            btn("🧺 Корзина", "cart"),
+            btn("👤 Профиль", "profile"),
+            btn("💬 Поддержка", "support"),
         ],
         [
-            btn("❓ Как это работает", "how", style="none"),
-            btn("📄 Публичная оферта", "offer", style="none"),
+            btn("❓ Как это работает", "how"),
+            btn("📄 Публичная оферта", "offer"),
         ],
     ]
     if is_http_url(content.site_url):
-        rows.append([btn("🌐 Сайт", url=content.site_url.strip(), style="none")])
+        rows.append([btn("🌐 Сайт", url=content.site_url.strip())])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def cart_button(db: Database, user_id: int) -> InlineKeyboardButton:
     totals = db.calc_cart(user_id)
     if totals.count:
-        return btn(
-            f"🧺 Корзина ({totals.count}) · {money(totals.total)}",
-            "cart",
-            style="success",
-        )
-    return btn("🧺 Корзина", "cart", style="success")
+        return btn(f"🧺 Корзина ({totals.count}) · {money(totals.total)}", "cart")
+    return btn("🧺 Корзина", "cart")
 
 
 def catalog_screen(db: Database, content: Content, settings: Settings, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     hits = db.list_hits(limit=4)
-    all_categories = db.get_categories_with_counts()
-    categories = [c for c in all_categories if int(c["product_count"]) > 0]
-    category_slugs = {int(c["id"]): str(c["slug"] or "") for c in all_categories}
+    categories = [c for c in db.get_categories_with_counts() if int(c["product_count"]) > 0]
     cart_ids = db.get_cart_product_ids(user_id)
     lines = [
         "🛍 <b>Каталог приложений</b>",
@@ -216,23 +142,14 @@ def catalog_screen(db: Database, content: Content, settings: Settings, user_id: 
         rows.append([btn("🏠 Главное меню", "menu")])
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
     for product in hits:
-        rows.append(
-            [
-                product_button(
-                    product,
-                    f"toggle:{int(product['id'])}:0:0",
-                    category_slugs.get(int(product["category_id"]), ""),
-                    int(product["id"]) in cart_ids,
-                )
-            ]
-        )
+        mark = "✅ " if int(product["id"]) in cart_ids else ""
+        label = f"{mark}{truncate(product['name'], 40)} · {price_label(product['price_rub'])}"
+        rows.append([btn(label, f"toggle:{int(product['id'])}:0:0")])
     for category in categories:
         emoji = (category["emoji"] or "").strip()
         title = truncate(category["title"], 30)
-        style, prefix = category_color(str(category["slug"] or ""), str(category["title"] or ""))
-        color_prefix = f"{prefix} " if prefix else ""
-        label = f"{color_prefix}{emoji + ' ' if emoji else ''}{title} ({int(category['product_count'])})"
-        rows.append([btn(label, f"cat:{int(category['id'])}:1", style=style)])
+        label = f"{emoji + ' ' if emoji else ''}{title} ({int(category['product_count'])})"
+        rows.append([btn(label, f"cat:{int(category['id'])}:1")])
     rows.append([cart_button(db, user_id), btn("🏠 Главное меню", "menu")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -266,18 +183,10 @@ def category_screen(
             "Нажмите на приложение, чтобы добавить его в корзину. Повторное нажатие убирает. ✅ — уже в корзине.",
         ]
     rows: list[list[InlineKeyboardButton]] = []
-    category_slug = str(category["slug"] or "")
     for product in products:
-        rows.append(
-            [
-                product_button(
-                    product,
-                    f"toggle:{int(product['id'])}:{category_id}:{page}",
-                    category_slug,
-                    int(product["id"]) in cart_ids,
-                )
-            ]
-        )
+        mark = "✅ " if int(product["id"]) in cart_ids else ""
+        label = f"{mark}{truncate(product['name'], 40)} · {price_label(product['price_rub'])}"
+        rows.append([btn(label, f"toggle:{int(product['id'])}:{category_id}:{page}")])
     if pages > 1:
         pagination: list[InlineKeyboardButton] = []
         if page > 1:
@@ -340,32 +249,23 @@ def cart_screen(
         if totals.promo_percent
         else "🏷 Ввести промокод"
     )
-    rows.append([btn(promo_label, "cart:promo", style="none")])
+    rows.append([btn(promo_label, "cart:promo")])
     rows.append(
         [
             btn(
                 "✅ Условия оферты приняты" if accepted else "☐ Принимаю условия оферты",
                 "cart:offer",
-                style="success" if accepted else "danger",
             )
         ]
     )
-    rows.append([btn("📄 Читать Публичную оферту", "offer", style="none")])
+    rows.append([btn("📄 Читать Публичную оферту", "offer")])
     if payment_methods is None:
         pay_label = (
             f"💳 Оплатить {money(totals.total)}" if totals.total > 0 else "✅ Получить бесплатно"
         )
         payment_methods = [("platega_card", pay_label)]
     for method, label in payment_methods:
-        rows.append(
-            [
-                btn(
-                    label,
-                    f"cart:pay:{method}",
-                    style=PAYMENT_BUTTON_STYLES.get(method, "primary"),
-                )
-            ]
-        )
+        rows.append([btn(label, f"cart:pay:{method}")])
     rows.append([btn("🛍 Каталог", "catalog"), btn("🧹 Очистить", "cart:clear")])
     rows.append([btn("🏠 Главное меню", "menu")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -396,10 +296,7 @@ def profile_screen(
     ]
     rows = [
         [btn("📦 Мои заказы", "orders")],
-        [
-            btn("🏷 Промокод", "cart:promo", style="none"),
-            btn("📄 Публичная оферта", "offer", style="none"),
-        ],
+        [btn("🏷 Промокод", "cart:promo"), btn("📄 Публичная оферта", "offer")],
         [btn("🛍 Каталог", "catalog"), btn("🏠 Главное меню", "menu")],
     ]
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -476,28 +373,12 @@ def order_detail_screen(
     if status == "pending":
         if provider == "telegram_stars":
             lines += ["", "Счёт на оплату звёздами отправлен в этот чат. После оплаты ссылки придут автоматически."]
-            rows.append(
-                [
-                    btn(
-                        "⭐ Оплатить звёздами",
-                        f"order:stars:{int(order['id'])}",
-                        style="none",
-                    )
-                ]
-            )
+            rows.append([btn("⭐ Оплатить звёздами", f"order:stars:{int(order['id'])}")])
         else:
             lines += ["", "После оплаты бот пришлёт ссылки на установку и инструкции."]
             if order["payment_url"]:
                 label = "📱 Открыть QR / СБП" if provider == "platega_qr" else "💳 Перейти к оплате"
-                rows.append(
-                    [
-                        btn(
-                            label,
-                            url=str(order["payment_url"]),
-                            style=PAYMENT_BUTTON_STYLES.get(provider, "primary"),
-                        )
-                    ]
-                )
+                rows.append([btn(label, url=str(order["payment_url"]))])
             rows.append([btn("🔄 Я оплатил(а) — проверить", f"order:check:{int(order['id'])}")])
     elif status == "paid":
         support_until = parse_iso(order["support_until"])
@@ -530,15 +411,7 @@ def payment_pending_screen(order, content: Content) -> tuple[str, InlineKeyboard
             label_btn = f"🪙 Оплатить в CryptoBot · {money(order['total'])}"
         else:
             label_btn = f"💳 Перейти к оплате · {money(order['total'])}"
-        rows.append(
-            [
-                btn(
-                    label_btn,
-                    url=str(order["payment_url"]),
-                    style=PAYMENT_BUTTON_STYLES.get(provider, "primary"),
-                )
-            ]
-        )
+        rows.append([btn(label_btn, url=str(order["payment_url"]))])
     rows.append([btn("🔄 Я оплатил(а)", f"order:check:{int(order['id'])}")])
     rows.append([btn("📦 Мои заказы", "orders"), btn("🏠 Главное меню", "menu")])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)

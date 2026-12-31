@@ -57,15 +57,7 @@ def build_catalog_router(
         )
         rows = []
         if is_http_url(content.support_url):
-            rows.append(
-                [
-                    btn(
-                        "💬 Написать в поддержку",
-                        url=content.support_url.strip(),
-                        style="danger",
-                    )
-                ]
-            )
+            rows.append([btn("💬 Написать в поддержку", url=content.support_url.strip())])
         rows.append([btn("🏠 Главное меню", "menu")])
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -73,9 +65,7 @@ def build_catalog_router(
         text = render_template(content.offer_text, content, settings)
         rows = []
         if is_http_url(content.offer_url):
-            rows.append(
-                [btn("📄 Открыть оферту", url=content.offer_url.strip(), style="none")]
-            )
+            rows.append([btn("📄 Открыть оферту", url=content.offer_url.strip())])
         rows.append([btn("⬅️ Вернуться в корзину", "cart")])
         rows.append([btn("🏠 Главное меню", "menu")])
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
