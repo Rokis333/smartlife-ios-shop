@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from datetime import datetime, timedelta, timezone
 
 from aiogram import F, Router
 from aiogram.filters import BaseFilter, Command, StateFilter
@@ -32,7 +33,7 @@ from screens import (
     render_template,
 )
 from services import activate_order, send_order_links
-from utils import esc, format_dt, is_http_url, money
+from utils import esc, format_dt, is_http_url, money, to_iso, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -98,6 +99,17 @@ class AddProduct(StatesGroup):
     url = State()
     instruction = State()
     hit = State()
+
+
+class AdminForm(StatesGroup):
+    waiting_price = State()
+    waiting_global = State()
+    waiting_bulk = State()
+    promo_code = State()
+    promo_percent = State()
+    promo_type = State()
+    promo_limit_uses = State()
+    promo_limit_until = State()
 
 
 def build_admin_router(
@@ -166,7 +178,8 @@ def build_admin_router(
     def admin_menu_kb() -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [btn("📦 Заказы", "adm:orders:0"), btn("🛍 Товары", "adm:products")],
+                [btn("📦 Заказы", "adm:orders:0"), btn("🛍 Товары и цены", "adm:products")],
+                [btn("💸 Скидки", "adm:discounts"), btn("🎟 Промокоды", "adm:promos")],
                 [btn("🔄 Обновить каталог из JSON", "adm:reload")],
             ]
         )
@@ -639,23 +652,17 @@ def build_admin_router(
         return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
     @router.callback_query(F.data == "adm:menu")
-    async def cb_adm_menu(callback: CallbackQuery) -> None:
+    async def cb_adm_menu(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
         await callback.answer()
         await edit_screen(callback, admin_menu_text(), admin_menu_kb())
 
     @router.callback_query(F.data == "adm:products")
-    async def cb_adm_products(callback: CallbackQuery) -> None:
+    async def cb_adm_products(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
         await callback.answer()
-        await edit_screen(
-            callback,
-            product_listing(),
-            InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [btn("🔄 Обновить из JSON", "adm:reload")],
-                    [btn("🏠 Админ-меню", "adm:menu")],
-                ]
-            ),
-        )
+        text, kb = products_edit_screen()
+        await edit_screen(callback, text, kb)
 
     @router.callback_query(F.data == "adm:reload")
     async def cb_adm_reload(callback: CallbackQuery) -> None:
@@ -777,5 +784,421 @@ def build_admin_router(
             await callback.answer("Не удалось отправить ссылки.", show_alert=True)
             return
         await callback.answer(f"Отправлено сообщений: {sent}." if sent else "Ссылки не отправлены.")
+
+    # ---------- discounts and promo admin panel ----------
+
+    def admin_cancel_kb() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[[btn("✖️ Отмена", "adm:menu", style="danger")]]
+        )
+
+    def products_edit_screen() -> tuple[str, InlineKeyboardMarkup]:
+        products = db.list_products(active_only=False, limit=100)
+        rows: list[list[InlineKeyboardButton]] = []
+        for product in products[:20]:
+            rows.append(
+                [
+                    btn(
+                        f"{esc(str(product['name']))[:30]} · {money(product['price_rub'])}",
+                        f"adm:price:{int(product['id'])}",
+                    )
+                ]
+            )
+        rows.append(
+            [btn("🔄 Обновить из JSON", "adm:reload"), btn("🏠 Админ-меню", "adm:menu")]
+        )
+        return product_listing(), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def discounts_screen() -> tuple[str, InlineKeyboardMarkup]:
+        global_pct = db.get_global_discount()
+        levels = db.list_bulk_discounts()
+        lines = [
+            "💸 <b>Скидки</b>",
+            SEP,
+            f"Общая скидка: <b>{global_pct}%</b>",
+            "",
+            "<b>Оптовые скидки</b>",
+        ]
+        if not levels:
+            lines.append("Уровни пока не настроены.")
+        for lv in levels:
+            lines.append(
+                f"• от {int(lv['min_items'])} приложений — <b>{int(lv['percent'])}%</b>"
+            )
+        lines += ["", "Скидки суммируются с промокодом (но не более 99%)."]
+        rows: list[list[InlineKeyboardButton]] = [
+            [btn(f"🌐 Изменить общую скидку ({global_pct}%)", "adm:global:set")]
+        ]
+        for lv in levels:
+            lid = int(lv["id"])
+            rows.append(
+                [
+                    btn(
+                        f"✏️ от {int(lv['min_items'])} шт — {int(lv['percent'])}%",
+                        f"adm:bulk:edit:{lid}",
+                    ),
+                    btn("❌", f"adm:bulk:del:{lid}", style="danger"),
+                ]
+            )
+        rows.append(
+            [btn("➕ Добавить оптовую скидку", "adm:bulk:add", style="success")]
+        )
+        rows.append(
+            [btn("🎟 Промокоды", "adm:promos"), btn("🏠 Админ-меню", "adm:menu")]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def promo_limit_text(promo) -> str:
+        columns = promo.keys()
+        limit_type = str(promo["limit_type"] or "uses") if "limit_type" in columns else "uses"
+        if limit_type == "until":
+            expires = str(promo["expires_at"] or "") if "expires_at" in columns else ""
+            return f"до {format_dt(expires)}" if expires else "срок не задан"
+        max_uses = promo["max_uses"]
+        limit_desc = f"из {int(max_uses)}" if max_uses is not None else "без лимита"
+        return f"активаций {int(promo['used_count'])} {limit_desc}"
+
+    def promos_screen() -> tuple[str, InlineKeyboardMarkup]:
+        promos = db.list_promos(limit=50)
+        lines = ["🎟 <b>Промокоды</b>", SEP]
+        if not promos:
+            lines.append("Промокодов пока нет.")
+        for promo in promos:
+            status = "вкл" if promo["is_active"] else "выкл"
+            lines.append(
+                f"• <code>{esc(promo['code'])}</code> — {int(promo['percent'])}% · "
+                f"{status} · {promo_limit_text(promo)}"
+            )
+        rows: list[list[InlineKeyboardButton]] = [
+            [btn("➕ Создать промокод", "adm:promo:new", style="success")]
+        ]
+        for promo in promos[:15]:
+            code = str(promo["code"])
+            toggle_cb = f"adm:promo:toggle:{code}"
+            delete_cb = f"adm:promo:del:{code}"
+            if len(toggle_cb.encode("utf-8")) > 64 or len(delete_cb.encode("utf-8")) > 64:
+                continue
+            rows.append(
+                [
+                    btn(
+                        f"{'⏸' if promo['is_active'] else '▶️'} {code}",
+                        toggle_cb,
+                    ),
+                    btn("❌", delete_cb, style="danger"),
+                ]
+            )
+        rows.append(
+            [btn("💸 Скидки", "adm:discounts"), btn("🏠 Админ-меню", "adm:menu")]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def parse_promo_expiry(raw: str) -> str | None:
+        text = raw.strip().lower()
+        if text.isdigit():
+            days = int(text)
+            if 1 <= days <= 3650:
+                return to_iso(utcnow() + timedelta(days=days))
+            return None
+        for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(text, fmt).replace(
+                    hour=23, minute=59, second=59, tzinfo=timezone.utc
+                )
+            except ValueError:
+                continue
+            return to_iso(dt) if dt > utcnow() else None
+        return None
+
+    @router.callback_query(F.data == "adm:discounts")
+    async def cb_adm_discounts(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await callback.answer()
+        text, kb = discounts_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data == "adm:promos")
+    async def cb_adm_promos(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await callback.answer()
+        text, kb = promos_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data.startswith("adm:price:"))
+    async def cb_adm_price(callback: CallbackQuery, state: FSMContext) -> None:
+        try:
+            product_id = int(callback.data.split(":")[2])
+        except (ValueError, IndexError):
+            await callback.answer("Неверный товар", show_alert=True)
+            return
+        product = db.get_product(product_id)
+        if not product:
+            await callback.answer("Товар не найден", show_alert=True)
+            return
+        await state.clear()
+        await state.set_state(AdminForm.waiting_price)
+        await state.update_data(product_id=product_id)
+        await callback.answer()
+        await edit_screen(
+            callback,
+            f"Введите новую цену для #{product_id} «{esc(product['name'])}» "
+            f"(сейчас {money(product['price_rub'])}):",
+            admin_cancel_kb(),
+        )
+
+    @router.callback_query(F.data == "adm:global:set")
+    async def cb_adm_global_set(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await state.set_state(AdminForm.waiting_global)
+        await callback.answer()
+        await edit_screen(
+            callback,
+            "Введите общую скидку в процентах (0–99, 0 — отключить):",
+            admin_cancel_kb(),
+        )
+
+    @router.callback_query(F.data == "adm:bulk:add")
+    async def cb_adm_bulk_add(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await state.set_state(AdminForm.waiting_bulk)
+        await callback.answer()
+        await edit_screen(
+            callback,
+            "Введите минимальное количество приложений и процент через пробел. "
+            "Например: <code>2 5</code> — от 2 приложений скидка 5%.",
+            admin_cancel_kb(),
+        )
+
+    @router.callback_query(F.data.startswith("adm:bulk:edit:"))
+    async def cb_adm_bulk_edit(callback: CallbackQuery, state: FSMContext) -> None:
+        try:
+            level_id = int(callback.data.split(":")[3])
+        except (ValueError, IndexError):
+            await callback.answer("Неверный уровень", show_alert=True)
+            return
+        level = next((x for x in db.list_bulk_discounts() if int(x["id"]) == level_id), None)
+        if not level:
+            await callback.answer("Уровень не найден", show_alert=True)
+            return
+        await state.clear()
+        await state.set_state(AdminForm.waiting_bulk)
+        await state.update_data(bulk_min_items=int(level["min_items"]))
+        await callback.answer()
+        await edit_screen(
+            callback,
+            f"Введите новый процент для оптовой скидки от {int(level['min_items'])} шт "
+            f"(сейчас {int(level['percent'])}%):",
+            admin_cancel_kb(),
+        )
+
+    @router.callback_query(F.data.startswith("adm:bulk:del:"))
+    async def cb_adm_bulk_del(callback: CallbackQuery, state: FSMContext) -> None:
+        try:
+            level_id = int(callback.data.split(":")[3])
+        except (ValueError, IndexError):
+            await callback.answer("Неверный уровень", show_alert=True)
+            return
+        await state.clear()
+        ok = db.delete_bulk_discount(level_id)
+        await callback.answer("Удалено" if ok else "Уровень не найден")
+        text, kb = discounts_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data == "adm:promo:new")
+    async def cb_adm_promo_new(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await state.set_state(AdminForm.promo_code)
+        await callback.answer()
+        await edit_screen(
+            callback,
+            "Введите код промокода (латиница/цифры/дефис, до 32 символов):",
+            admin_cancel_kb(),
+        )
+
+    @router.callback_query(AdminForm.promo_type, F.data.startswith("adm:promo:type:"))
+    async def cb_adm_promo_type(callback: CallbackQuery, state: FSMContext) -> None:
+        kind = callback.data.rsplit(":", 1)[-1]
+        data = await state.get_data()
+        if not data.get("promo_code") or data.get("promo_percent") is None:
+            await state.clear()
+            await callback.answer("Сессия истекла, начните заново", show_alert=True)
+            return
+        if kind == "uses":
+            await state.set_state(AdminForm.promo_limit_uses)
+            prompt = "Введите количество активаций (целое число от 1):"
+        else:
+            await state.set_state(AdminForm.promo_limit_until)
+            prompt = "Введите срок действия: количество дней (например, 7) или дату ДД.ММ.ГГГГ:"
+        await callback.answer()
+        await edit_screen(callback, prompt, admin_cancel_kb())
+
+    @router.callback_query(F.data.startswith("adm:promo:toggle:"))
+    async def cb_adm_promo_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+        code = callback.data.split(":", 3)[3]
+        promo = db.get_promo(code)
+        if not promo:
+            await callback.answer("Промокод не найден", show_alert=True)
+            return
+        db.set_promo_active(code, not bool(promo["is_active"]))
+        await callback.answer("Статус изменён")
+        text, kb = promos_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.callback_query(F.data.startswith("adm:promo:del:"))
+    async def cb_adm_promo_del(callback: CallbackQuery, state: FSMContext) -> None:
+        code = callback.data.split(":", 3)[3]
+        ok = db.delete_promo(code)
+        await callback.answer("Удалено" if ok else "Промокод не найден")
+        text, kb = promos_screen()
+        await edit_screen(callback, text, kb)
+
+    @router.message(AdminForm.waiting_price, F.text, ~F.text.startswith("/"))
+    async def adm_price_step(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        product_id = int(data.get("product_id") or 0)
+        raw = (message.text or "").replace("\u00a0", " ").replace(" ", "")
+        raw = raw.replace("₽", "").replace("руб.", "").replace("руб", "")
+        if not raw.isdigit() or int(raw) > 1_000_000:
+            await message.answer("Введите целую цену в рублях от 0 до 1 000 000:")
+            return
+        price = int(raw)
+        if not db.update_product(product_id, price_rub=price):
+            await state.clear()
+            await message.answer("Товар не найден.")
+            return
+        await state.clear()
+        await message.answer(f"✅ Цена товара #{product_id}: {money(price)}.")
+        text, kb = products_edit_screen()
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(AdminForm.waiting_global, F.text, ~F.text.startswith("/"))
+    async def adm_global_step(message: Message, state: FSMContext) -> None:
+        raw = (message.text or "").strip().replace("%", "")
+        if not raw.isdigit() or int(raw) > 99:
+            await message.answer("Введите число от 0 до 99 (0 — отключить общую скидку):")
+            return
+        percent = int(raw)
+        db.set_global_discount(percent)
+        await state.clear()
+        await message.answer(f"✅ Общая скидка: {percent}%.")
+        text, kb = discounts_screen()
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(AdminForm.waiting_bulk, F.text, ~F.text.startswith("/"))
+    async def adm_bulk_step(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        text = (message.text or "").replace(",", " ")
+        parts = [p for p in text.split() if p]
+        existing_min = data.get("bulk_min_items")
+        try:
+            if existing_min:
+                if len(parts) != 1 or not parts[0].rstrip("%").isdigit():
+                    raise ValueError
+                min_items = int(existing_min)
+                percent = int(parts[0].rstrip("%"))
+            else:
+                if len(parts) != 2 or not all(p.rstrip("%").isdigit() for p in parts):
+                    raise ValueError
+                min_items = int(parts[0])
+                percent = int(parts[1].rstrip("%"))
+        except (TypeError, ValueError):
+            hint = (
+                "Введите новый процент одним числом, например: 7"
+                if existing_min
+                else "Введите два числа, например: 2 5"
+            )
+            await message.answer(f"Не понял формат. {hint}")
+            return
+        try:
+            db.upsert_bulk_discount(min_items, percent)
+        except ValueError as exc:
+            await message.answer(f"Ошибка: {esc(exc)}")
+            return
+        await state.clear()
+        await message.answer(f"✅ Оптовая скидка: от {min_items} шт — {percent}%.")
+        text_screen, kb = discounts_screen()
+        await message.answer(text_screen, reply_markup=kb)
+
+    @router.message(AdminForm.promo_code, F.text, ~F.text.startswith("/"))
+    async def adm_promo_code_step(message: Message, state: FSMContext) -> None:
+        code = "".join((message.text or "").split()).upper()
+        if (
+            not (2 <= len(code) <= 32)
+            or not code.isascii()
+            or not all(ch.isalnum() or ch in "_-" for ch in code)
+        ):
+            await message.answer("Код должен быть от 2 до 32 символов: латиница, цифры, «_» или «-».")
+            return
+        await state.update_data(promo_code=code)
+        await state.set_state(AdminForm.promo_percent)
+        await message.answer(
+            f"Промокод «{esc(code)}». Введите скидку в процентах (1–99):",
+            reply_markup=admin_cancel_kb(),
+        )
+
+    @router.message(AdminForm.promo_percent, F.text, ~F.text.startswith("/"))
+    async def adm_promo_percent_step(message: Message, state: FSMContext) -> None:
+        raw = (message.text or "").strip().replace("%", "")
+        if not raw.isdigit() or not (1 <= int(raw) <= 99):
+            await message.answer("Введите процент скидки от 1 до 99:")
+            return
+        await state.update_data(promo_percent=int(raw))
+        await state.set_state(AdminForm.promo_type)
+        await message.answer(
+            "Выберите, чем ограничивать промокод:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("🔢 По количеству активаций", "adm:promo:type:uses")],
+                    [btn("📅 По сроку действия", "adm:promo:type:until")],
+                    [btn("✖️ Отмена", "adm:menu", style="danger")],
+                ]
+            ),
+        )
+
+    @router.message(AdminForm.promo_limit_uses, F.text, ~F.text.startswith("/"))
+    async def adm_promo_uses_step(message: Message, state: FSMContext) -> None:
+        raw = (message.text or "").strip()
+        if not raw.isdigit() or int(raw) < 1:
+            await message.answer("Введите целое количество активаций от 1:")
+            return
+        data = await state.get_data()
+        try:
+            code = db.upsert_promo(
+                str(data.get("promo_code") or ""),
+                int(data.get("promo_percent") or 0),
+                max_uses=int(raw),
+                limit_type="uses",
+            )
+        except ValueError as exc:
+            await message.answer(f"Ошибка: {esc(exc)}")
+            return
+        await state.clear()
+        await message.answer(f"✅ Промокод «{esc(code)}» создан: {data.get('promo_percent')}%, активаций: {int(raw)}.")
+        text, kb = promos_screen()
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(AdminForm.promo_limit_until, F.text, ~F.text.startswith("/"))
+    async def adm_promo_until_step(message: Message, state: FSMContext) -> None:
+        expires_at = parse_promo_expiry(message.text or "")
+        if not expires_at:
+            await message.answer("Введите количество дней (1–3650) или дату ДД.ММ.ГГГГ в будущем:")
+            return
+        data = await state.get_data()
+        try:
+            code = db.upsert_promo(
+                str(data.get("promo_code") or ""),
+                int(data.get("promo_percent") or 0),
+                limit_type="until",
+                expires_at=expires_at,
+            )
+        except ValueError as exc:
+            await message.answer(f"Ошибка: {esc(exc)}")
+            return
+        await state.clear()
+        await message.answer(
+            f"✅ Промокод «{esc(code)}» создан: {data.get('promo_percent')}%, "
+            f"действует до {format_dt(expires_at)}."
+        )
+        text, kb = promos_screen()
+        await message.answer(text, reply_markup=kb)
 
     return router

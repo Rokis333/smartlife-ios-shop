@@ -313,10 +313,16 @@ def cart_screen(
         lines.append(f"• {esc(item['name'])} — {money(item['price_rub'])}")
     lines.append(SEP)
     lines.append(f"Сумма: {money(totals.subtotal)}")
-    if totals.promo_percent:
+    if totals.global_percent:
+        lines.append(f"Общая скидка: −{totals.global_percent}%")
+    if totals.bulk_percent:
         lines.append(
-            f"Промокод «{esc(totals.promo_code)}»: −{money(totals.discount)} (−{totals.promo_percent}%)"
+            f"Оптовая скидка (от {totals.bulk_min_items} шт): −{totals.bulk_percent}%"
         )
+    if totals.promo_percent:
+        lines.append(f"Промокод «{esc(totals.promo_code)}»: −{totals.promo_percent}%")
+    if totals.discount:
+        lines.append(f"Скидка итого: −{money(totals.discount)}")
     lines.append(f"<b>К оплате: {money(totals.total)}</b>")
     lines.append("")
     if accepted:

@@ -68,7 +68,20 @@ CREATE TABLE IF NOT EXISTS promos (
     max_uses INTEGER,
     used_count INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    limit_type TEXT NOT NULL DEFAULT 'uses',
+    expires_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bulk_discounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    min_items INTEGER NOT NULL UNIQUE CHECK(min_items >= 2),
+    percent INTEGER NOT NULL CHECK(percent BETWEEN 1 AND 99)
 );
 
 CREATE TABLE IF NOT EXISTS orders (
@@ -172,6 +185,9 @@ class CartTotals:
     total: int
     promo_code: str | None
     promo_percent: int
+    global_percent: int = 0
+    bulk_percent: int = 0
+    bulk_min_items: int = 0
 
     @property
     def count(self) -> int:
@@ -245,6 +261,15 @@ class Database:
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_public_token ON orders(public_token)"
             )
+            promo_columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(promos)").fetchall()
+            }
+            for name, ddl in {
+                "limit_type": "TEXT NOT NULL DEFAULT 'uses'",
+                "expires_at": "TEXT NOT NULL DEFAULT ''",
+            }.items():
+                if name not in promo_columns:
+                    self._conn.execute(f"ALTER TABLE promos ADD COLUMN {name} {ddl}")
             self._conn.commit()
 
     def close(self) -> None:
@@ -582,7 +607,13 @@ class Database:
     # ---------- promos ----------
 
     def upsert_promo(
-        self, code: str, percent: int, max_uses: int | None = None, is_active: bool = True
+        self,
+        code: str,
+        percent: int,
+        max_uses: int | None = None,
+        is_active: bool = True,
+        expires_at: str | None = None,
+        limit_type: str | None = None,
     ) -> str:
         clean = " ".join(str(code or "").split()).upper()
         if not clean:
@@ -590,24 +621,47 @@ class Database:
         percent = int(percent)
         if percent < 1 or percent > 99:
             raise ValueError("Скидка должна быть от 1 до 99 процентов")
-        if max_uses is not None and int(max_uses) < 1:
-            raise ValueError("Лимит использований должен быть положительным")
+        kind = str(limit_type or "").strip().lower()
+        if kind not in ("uses", "until"):
+            kind = "until" if expires_at else "uses"
+        if kind == "uses":
+            expires_clean = ""
+            if max_uses is not None:
+                max_uses = int(max_uses)
+                if max_uses < 1:
+                    raise ValueError("Лимит использований должен быть положительным")
+        else:
+            max_uses = None
+            raw_expires = str(expires_at or "").strip()
+            if not raw_expires:
+                raise ValueError("Укажите срок действия промокода")
+            parsed = parse_iso(raw_expires)
+            if parsed is None:
+                raise ValueError("Неверный формат срока действия")
+            expires_clean = to_iso(parsed)
         with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT INTO promos(code, percent, max_uses, used_count, is_active, created_at)
-                VALUES(?, ?, ?, 0, ?, ?)
+                INSERT INTO promos(
+                    code, percent, max_uses, used_count, is_active, created_at,
+                    limit_type, expires_at
+                )
+                VALUES(?, ?, ?, 0, ?, ?, ?, ?)
                 ON CONFLICT(code) DO UPDATE SET
                     percent = excluded.percent,
                     max_uses = excluded.max_uses,
-                    is_active = excluded.is_active
+                    is_active = excluded.is_active,
+                    limit_type = excluded.limit_type,
+                    expires_at = excluded.expires_at
                 """,
                 (
                     clean,
                     percent,
-                    int(max_uses) if max_uses is not None else None,
+                    max_uses,
                     int(bool(is_active)),
                     to_iso(utcnow()),
+                    kind,
+                    expires_clean,
                 ),
             )
             return clean
@@ -615,6 +669,46 @@ class Database:
     def get_promo(self, code: str) -> sqlite3.Row | None:
         clean = " ".join(str(code or "").split()).upper()
         return self._conn.execute("SELECT * FROM promos WHERE code = ?", (clean,)).fetchone()
+
+    def list_promos(self, limit: int = 30) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM promos ORDER BY is_active DESC, code LIMIT ?", (int(limit),)
+        ).fetchall()
+
+    def set_promo_active(self, code: str, active: bool) -> bool:
+        clean = " ".join(str(code or "").split()).upper()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE promos SET is_active = ? WHERE code = ?",
+                (int(bool(active)), clean),
+            )
+            return cur.rowcount > 0
+
+    def delete_promo(self, code: str) -> bool:
+        clean = " ".join(str(code or "").split()).upper()
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM promos WHERE code = ?", (clean,))
+            return cur.rowcount > 0
+
+    def _promo_is_valid(self, promo: sqlite3.Row | None) -> bool:
+        if not promo or not int(promo["is_active"] or 0):
+            return False
+        if promo["max_uses"] is not None and int(promo["used_count"]) >= int(promo["max_uses"]):
+            return False
+        columns = promo.keys()
+        limit_type = str(promo["limit_type"] or "uses") if "limit_type" in columns else "uses"
+        expires = str(promo["expires_at"] or "").strip() if "expires_at" in columns else ""
+        if limit_type == "until":
+            if not expires:
+                return False
+            parsed = parse_iso(expires)
+            if parsed is None or parsed <= utcnow():
+                return False
+        elif expires:
+            parsed = parse_iso(expires)
+            if parsed is not None and parsed <= utcnow():
+                return False
+        return True
 
     def set_user_promo(self, user_id: int, code: str | None) -> None:
         clean = " ".join(str(code or "").split()).upper() or None
@@ -632,13 +726,88 @@ class Database:
             """,
             (int(user_id),),
         ).fetchone()
-        if not row:
-            return None
-        if not row["is_active"]:
-            return None
-        if row["max_uses"] is not None and int(row["used_count"]) >= int(row["max_uses"]):
-            return None
-        return row
+        return row if self._promo_is_valid(row) else None
+
+    # ---------- discounts: settings, bulk, calculation ----------
+
+    def get_global_discount(self) -> int:
+        row = self._conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'global_discount_percent'"
+        ).fetchone()
+        try:
+            value = int(row["value"]) if row else 0
+        except (TypeError, ValueError):
+            value = 0
+        return max(0, min(99, value))
+
+    def set_global_discount(self, percent: int) -> None:
+        percent = int(percent)
+        if percent < 0 or percent > 99:
+            raise ValueError("Общая скидка должна быть от 0 до 99 процентов")
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings(key, value) VALUES('global_discount_percent', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (str(percent),),
+            )
+
+    def list_bulk_discounts(self) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM bulk_discounts ORDER BY min_items"
+        ).fetchall()
+
+    def upsert_bulk_discount(self, min_items: int, percent: int) -> int:
+        min_items = int(min_items)
+        percent = int(percent)
+        if min_items < 2:
+            raise ValueError("Минимальное количество — от 2 приложений")
+        if percent < 1 or percent > 99:
+            raise ValueError("Скидка должна быть от 1 до 99 процентов")
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT id FROM bulk_discounts WHERE min_items = ?", (min_items,)
+            ).fetchone()
+            if row:
+                self._conn.execute(
+                    "UPDATE bulk_discounts SET percent = ? WHERE id = ?",
+                    (percent, int(row["id"])),
+                )
+                return int(row["id"])
+            cur = self._conn.execute(
+                "INSERT INTO bulk_discounts(min_items, percent) VALUES(?, ?)",
+                (min_items, percent),
+            )
+            return int(cur.lastrowid)
+
+    def delete_bulk_discount(self, discount_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM bulk_discounts WHERE id = ?", (int(discount_id),)
+            )
+            return cur.rowcount > 0
+
+    def bulk_discount_for_count(self, count: int) -> sqlite3.Row | None:
+        return self._conn.execute(
+            """
+            SELECT * FROM bulk_discounts
+            WHERE min_items <= ?
+            ORDER BY min_items DESC, percent DESC
+            LIMIT 1
+            """,
+            (int(count),),
+        ).fetchone()
+
+    def _discount_percentages(
+        self, item_count: int, promo_percent: int
+    ) -> tuple[int, int, int, int]:
+        global_percent = self.get_global_discount()
+        bulk = self.bulk_discount_for_count(item_count)
+        bulk_percent = int(bulk["percent"]) if bulk else 0
+        bulk_min = int(bulk["min_items"]) if bulk else 0
+        total_percent = min(99, max(0, int(promo_percent)) + global_percent + bulk_percent)
+        return global_percent, bulk_percent, bulk_min, total_percent
 
     # ---------- offer acceptance ----------
 
@@ -676,15 +845,21 @@ class Database:
         items = self.get_cart_items(user_id)
         subtotal = sum(int(item["price_rub"]) for item in items)
         promo = self.get_active_promo_for_user(user_id)
-        percent = int(promo["percent"]) if promo else 0
-        discount = (subtotal * percent) // 100 if percent else 0
+        promo_percent = int(promo["percent"]) if promo else 0
+        global_percent, bulk_percent, bulk_min, total_percent = self._discount_percentages(
+            len(items), promo_percent
+        )
+        discount = (subtotal * total_percent) // 100 if total_percent else 0
         return CartTotals(
             items=items,
             subtotal=subtotal,
             discount=discount,
             total=subtotal - discount,
             promo_code=str(promo["code"]) if promo else None,
-            promo_percent=percent,
+            promo_percent=promo_percent,
+            global_percent=global_percent,
+            bulk_percent=bulk_percent,
+            bulk_min_items=bulk_min,
         )
 
     # ---------- orders ----------
@@ -708,10 +883,7 @@ class Database:
             """,
             (int(user_id),),
         ).fetchone()
-        if promo and (
-            not promo["is_active"]
-            or (promo["max_uses"] is not None and int(promo["used_count"]) >= int(promo["max_uses"]))
-        ):
+        if not self._promo_is_valid(promo):
             promo = None
         return promo, (int(promo["percent"]) if promo else 0)
 
@@ -767,8 +939,9 @@ class Database:
             if not items:
                 raise ValueError("Корзина пуста")
             subtotal = sum(int(item["price_rub"]) for item in items)
-            promo, percent = self._promo_for_checkout(user_id)
-            discount = (subtotal * percent) // 100 if percent else 0
+            promo, promo_percent = self._promo_for_checkout(user_id)
+            _, _, _, total_percent = self._discount_percentages(len(items), promo_percent)
+            discount = (subtotal * total_percent) // 100 if total_percent else 0
             order_id = self._insert_order_locked(
                 user_id=user_id,
                 items=items,
@@ -813,8 +986,9 @@ class Database:
                 groups.setdefault(key, []).append(item)
 
             subtotal_all = sum(int(item["price_rub"]) for item in items)
-            promo, percent = self._promo_for_checkout(user_id)
-            total_discount = (subtotal_all * percent) // 100 if percent else 0
+            promo, promo_percent = self._promo_for_checkout(user_id)
+            _, _, _, total_percent = self._discount_percentages(len(items), promo_percent)
+            total_discount = (subtotal_all * total_percent) // 100 if total_percent else 0
             entries = list(groups.items())
             order_ids: list[int] = []
             remaining_discount = total_discount
@@ -822,8 +996,8 @@ class Database:
                 subtotal = sum(int(item["price_rub"]) for item in group_items)
                 if index == len(entries) - 1:
                     discount = remaining_discount
-                elif percent:
-                    discount = min((subtotal * percent) // 100, remaining_discount)
+                elif total_percent:
+                    discount = min((subtotal * total_percent) // 100, remaining_discount)
                 else:
                     discount = 0
                 remaining_discount -= discount
