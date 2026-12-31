@@ -207,9 +207,16 @@ async def activate_order(
     content: Content,
     order_id: int,
     payment_id: str | None = None,
+    *,
+    allow_canceled: bool = False,
 ) -> bool:
     """Marks a pending order as paid (once) and sends links and instructions."""
-    changed = db.mark_order_paid(order_id, settings.support_days, payment_id)
+    changed = db.mark_order_paid(
+        order_id,
+        settings.support_days,
+        payment_id,
+        allow_canceled=allow_canceled,
+    )
     if not changed:
         return False
     order = db.get_order(order_id)
@@ -263,7 +270,7 @@ async def refresh_order_payment(
     manager,
     order_id: int,
 ) -> str:
-    """Проверяет удалённый платёж (ЮMoney или CryptoBot) и активирует заказ при успехе."""
+    """Проверяет удалённый платёж (Platega или CryptoBot) и активирует заказ при успехе."""
     order = db.get_order(order_id)
     if not order:
         return "missing"

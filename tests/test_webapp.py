@@ -182,6 +182,93 @@ def test_order_uses_sku_specific_apple_account(tmp_path):
     db.close()
 
 
+def test_platega_callback_activates_order_and_checks_auth(tmp_path):
+    db = make_db(tmp_path)
+    db.ensure_user(1, "buyer", "Покупатель")
+    product = db.list_products(active_only=True)[0]
+    db.toggle_cart(1, int(product["id"]))
+    db.toggle_offer(1)
+    order_id = db.create_order_from_cart(1)
+    db.set_order_payment(order_id, "tx-1", "https://pay.example/1", provider="platega_qr")
+    order = db.get_order(order_id)
+    settings = Settings(
+        payment_mode="live",
+        platega_merchant_id="merchant-1",
+        platega_secret="secret-1",
+        stars_per_rub=0,
+    )
+    app = create_app(db, settings, Content())
+    headers = {"X-MerchantId": "merchant-1", "X-Secret": "secret-1"}
+    payload = {
+        "id": "tx-1",
+        "amount": float(order["total"]),
+        "currency": "RUB",
+        "status": "CONFIRMED",
+        "paymentMethod": 2,
+        "payload": f"order:{order_id}",
+    }
+
+    async def scenario():
+        async with TestClient(TestServer(app)) as client:
+            r = await client.post(
+                "/api/payments/platega/callback",
+                json=payload,
+                headers={"X-MerchantId": "merchant-1", "X-Secret": "wrong"},
+            )
+            assert r.status == 401
+            assert db.get_order(order_id)["status"] == "pending"
+
+            r = await client.post(
+                "/api/payments/platega/callback",
+                json={**payload, "amount": 1},
+                headers=headers,
+            )
+            assert r.status == 400
+            assert db.get_order(order_id)["status"] == "pending"
+
+            r = await client.post(
+                "/api/payments/platega/callback", json=payload, headers=headers
+            )
+            assert r.status == 200
+            assert db.get_order(order_id)["status"] == "paid"
+            assert db.get_order_by_payment_id("tx-1")["id"] == order_id
+
+            # Повторный колбэк идемпотентен.
+            r = await client.post(
+                "/api/payments/platega/callback", json=payload, headers=headers
+            )
+            assert r.status == 200
+
+            # CANCELED отменяет ожидающий заказ, поздний CONFIRMED возвращает оплату.
+            db.toggle_cart(1, int(product["id"]))
+            db.toggle_offer(1)
+            second_id = db.create_order_from_cart(1)
+            db.set_order_payment(second_id, "tx-2", "https://pay.example/2", provider="platega_card")
+            second = db.get_order(second_id)
+            second_payload = {
+                "id": "tx-2",
+                "amount": float(second["total"]),
+                "currency": "RUB",
+                "status": "CANCELED",
+                "paymentMethod": 11,
+            }
+            r = await client.post(
+                "/api/payments/platega/callback", json=second_payload, headers=headers
+            )
+            assert r.status == 200
+            assert db.get_order(second_id)["status"] == "canceled"
+            r = await client.post(
+                "/api/payments/platega/callback",
+                json={**second_payload, "status": "CONFIRMED"},
+                headers=headers,
+            )
+            assert r.status == 200
+            assert db.get_order(second_id)["status"] == "paid"
+
+    asyncio.run(scenario())
+    db.close()
+
+
 def test_settings_parse_sku_specific_apple_accounts(tmp_path, monkeypatch):
     monkeypatch.setenv("APPLE_ID_LOGIN", "default@example.com")
     monkeypatch.setenv("APPLE_ID_PASSWORD", "default-pass")

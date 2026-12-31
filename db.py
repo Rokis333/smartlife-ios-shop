@@ -864,6 +864,15 @@ class Database:
             "SELECT * FROM orders WHERE public_token = ?", (clean,)
         ).fetchone()
 
+    def get_order_by_payment_id(self, payment_id: str) -> sqlite3.Row | None:
+        clean = str(payment_id or "").strip()
+        if not clean:
+            return None
+        return self._conn.execute(
+            "SELECT * FROM orders WHERE payment_id = ? ORDER BY id DESC LIMIT 1",
+            (clean,),
+        ).fetchone()
+
     def ensure_public_token(self, order_id: int) -> str:
         with self._lock, self._conn:
             row = self._conn.execute(
@@ -971,24 +980,33 @@ class Database:
         ).fetchall()
 
     def mark_order_paid(
-        self, order_id: int, support_days: int = 14, payment_id: str | None = None
+        self,
+        order_id: int,
+        support_days: int = 14,
+        payment_id: str | None = None,
+        allow_canceled: bool = False,
     ) -> bool:
         with self._lock, self._conn:
             order = self._conn.execute("SELECT * FROM orders WHERE id = ?", (int(order_id),)).fetchone()
-            if not order or order["status"] != "pending":
+            if not order:
+                return False
+            status = order["status"]
+            allowed = status == "pending" or (allow_canceled and status == "canceled")
+            if not allowed:
                 return False
             now = utcnow()
             cur = self._conn.execute(
                 """
                 UPDATE orders
                 SET status = 'paid', paid_at = ?, support_until = ?, payment_id = COALESCE(?, payment_id)
-                WHERE id = ? AND status = 'pending'
+                WHERE id = ? AND status = ?
                 """,
                 (
                     to_iso(now),
                     to_iso(now + timedelta(days=int(support_days))),
                     payment_id,
                     int(order_id),
+                    status,
                 ),
             )
             if cur.rowcount == 0:

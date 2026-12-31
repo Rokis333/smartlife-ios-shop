@@ -133,12 +133,12 @@ def test_payment_pending_screen(db, content, settings):
     db.toggle_cart(5, int(product["id"]))
     db.toggle_offer(5)
     order_id = db.create_order_from_cart(5, clear_cart=False, clear_offer=False)
-    db.set_order_payment(order_id, "pay-123", "https://yookassa.example/pay")
+    db.set_order_payment(order_id, "pay-123", "https://platega.example/pay")
     order = db.get_order(order_id)
     text, kb = payment_pending_screen(order, content)
     assert f"Заказ #{order_id}" in text
     buttons = all_buttons(kb)
-    assert any(b.url == "https://yookassa.example/pay" for b in buttons if b.url)
+    assert any(b.url == "https://platega.example/pay" for b in buttons if b.url)
     assert any(b.callback_data == f"order:check:{order_id}" for b in buttons)
 
 

@@ -170,7 +170,7 @@ def main() -> int:
     manager = PaymentManager(settings)
     if settings.payment_mode == "live" and not manager.available_methods("telegram"):
         print("Для PAYMENT_MODE=live не настроен ни один способ оплаты для Telegram.")
-        print("Проверьте YOOKASSA_SHOP_ID/SECRET, CRYPTOBOT_TOKEN и STARS_PER_RUB.")
+        print("Проверьте PLATEGA_MERCHANT_ID/PLATEGA_SECRET, CRYPTOBOT_TOKEN и STARS_PER_RUB.")
         manager.close()
         db.close()
         return 1

@@ -347,7 +347,7 @@ def test_checkout_splits_demo_orders_by_apple_account(tmp_path):
 
     class FakeCallback:
         def __init__(self) -> None:
-            self.data = "cart:pay:yoomoney_card"
+            self.data = "cart:pay:platega_card"
             self.from_user = FakeUser()
             self.bot = FakeBot()
             self.message = FakeMessage()

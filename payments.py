@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 import math
-import uuid
 from typing import Any
 
 import aiohttp
 
+PLATEGA_PAYMENT_METHODS = {
+    "platega_card": 11,
+    "platega_qr": 2,
+}
+
 METHOD_LABELS = {
-    "yoomoney_card": "Карта (ЮMoney)",
-    "yoomoney_qr": "QR / СБП (ЮMoney)",
+    "platega_card": "Карта (Platega)",
+    "platega_qr": "QR / СБП (Platega)",
     "telegram_stars": "Звёзды Telegram",
     "cryptobot": "CryptoBot",
     "vk_pay": "VK Pay",
@@ -39,19 +43,19 @@ def _proxy_connector(proxy_url: str | None):
     return ProxyConnector.from_url(proxy_url)
 
 
-class YooKassaClient:
-    """Клиент ЮKassa/ЮMoney API (карты и СБП/QR)."""
+class PlategaClient:
+    """Клиент Platega API (карты и СБП/QR)."""
 
     def __init__(
         self,
-        shop_id: str,
-        secret_key: str,
-        api_url: str = "https://api.yookassa.ru/v3",
+        merchant_id: str,
+        secret: str,
+        api_url: str = "https://api.payplatform.cc",
         timeout: float = 25.0,
         proxy_url: str | None = None,
     ) -> None:
-        self.shop_id = shop_id
-        self.secret_key = secret_key
+        self.merchant_id = merchant_id
+        self.secret = secret
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
         self.proxy_url = proxy_url
@@ -61,8 +65,12 @@ class YooKassaClient:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 connector=_proxy_connector(self.proxy_url),
-                auth=aiohttp.BasicAuth(self.shop_id, self.secret_key),
                 timeout=aiohttp.ClientTimeout(total=self.timeout),
+                headers={
+                    "X-MerchantId": self.merchant_id,
+                    "X-Secret": self.secret,
+                    "Content-Type": "application/json",
+                },
             )
         return self._session
 
@@ -75,28 +83,31 @@ class YooKassaClient:
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         url = f"{self.api_url}{path}"
         try:
-            async with self._get_session().request(method, url, json=payload, headers=headers) as response:
+            async with self._get_session().request(method, url, json=payload) as response:
                 text = await response.text()
                 try:
                     data = json.loads(text) if text else {}
                 except ValueError:
                     data = {"raw": text}
                 if response.status >= 400:
-                    description = data.get("description") or data.get("message") or f"HTTP {response.status}"
+                    description = (
+                        data.get("message")
+                        or data.get("description")
+                        or f"HTTP {response.status}"
+                    )
                     raise PaymentError(str(description))
                 if not isinstance(data, dict):
-                    raise PaymentError("Неожиданный ответ платёжного API")
+                    raise PaymentError("Неожиданный ответ Platega API")
                 return data
         except PaymentError:
             raise
         except aiohttp.ClientError as exc:
-            raise PaymentError(f"Нет связи с платёжным API: {exc}") from exc
+            raise PaymentError(f"Нет связи с Platega API: {exc}") from exc
         except TimeoutError as exc:
-            raise PaymentError("Платёжный API не ответил вовремя") from exc
+            raise PaymentError("Platega API не ответил вовремя") from exc
 
     async def create_payment(
         self,
@@ -104,29 +115,28 @@ class YooKassaClient:
         amount_rub: int,
         description: str,
         return_url: str,
-        metadata: dict[str, Any] | None = None,
-        idempotence_key: str | None = None,
-        payment_method_type: str | None = None,
+        payment_method: int,
+        order_id: int,
+        user_id: int,
+        buyer_email: str,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "amount": {"value": f"{int(amount_rub)}.00", "currency": "RUB"},
-            "capture": True,
-            "confirmation": {"type": "redirect", "return_url": return_url},
-            "description": description[:128],
+            "paymentMethod": int(payment_method),
+            "paymentDetails": {"amount": int(amount_rub), "currency": "RUB"},
+            "description": description[:255],
+            "return": return_url,
+            "failedUrl": return_url,
+            "payload": f"order:{int(order_id)}",
+            "orderId": str(int(order_id)),
+            "metadata": {
+                "user_email": buyer_email,
+                "userId": str(int(user_id)),
+            },
         }
-        if payment_method_type:
-            # Для СБП/QR: payment_method_data.type = sbp, подтверждение redirect.
-            payload["payment_method_data"] = {"type": payment_method_type}
-        if metadata:
-            payload["metadata"] = {str(k): str(v) for k, v in metadata.items()}
-        headers = {
-            "Idempotence-Key": idempotence_key or str(uuid.uuid4()),
-            "Content-Type": "application/json",
-        }
-        return await self._request("POST", "/payments", payload=payload, headers=headers)
+        return await self._request("POST", "/transaction/process", payload=payload)
 
-    async def get_payment(self, payment_id: str) -> dict[str, Any]:
-        return await self._request("GET", f"/payments/{payment_id}")
+    async def get_transaction(self, transaction_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/transaction/{transaction_id}")
 
 
 class CryptoBotClient:

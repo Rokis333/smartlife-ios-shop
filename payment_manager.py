@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from config import Settings
 from payments import (
+    PLATEGA_PAYMENT_METHODS,
     CryptoBotClient,
     PaymentError,
-    YooKassaClient,
+    PlategaClient,
     method_label,
     stars_for_rub,
 )
@@ -30,16 +31,16 @@ class PaymentManager:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.live = settings.payment_mode == "live"
-        self.yookassa: YooKassaClient | None = None
+        self.platega: PlategaClient | None = None
         self.cryptobot: CryptoBotClient | None = None
         # Хуки платформенных адаптеров (VK Pay, MAX Pay): метод -> async callable.
         self._native_create: dict = {}
         self._native_check: dict = {}
-        if settings.yookassa_configured:
-            self.yookassa = YooKassaClient(
-                settings.yookassa_shop_id,
-                settings.yookassa_secret_key,
-                settings.yookassa_api_url,
+        if settings.platega_configured:
+            self.platega = PlategaClient(
+                settings.platega_merchant_id,
+                settings.platega_secret,
+                settings.platega_api_url,
                 proxy_url=settings.proxy_url or None,
             )
         if settings.cryptobot_configured:
@@ -63,8 +64,8 @@ class PaymentManager:
             method = method.strip().lower()
             if not method or method in result:
                 continue
-            if method in ("yoomoney_card", "yoomoney_qr"):
-                ok = (not self.live) or self.yookassa is not None
+            if method in PLATEGA_PAYMENT_METHODS:
+                ok = (not self.live) or self.platega is not None
             elif method == "cryptobot":
                 ok = platform == "telegram" and ((not self.live) or self.cryptobot is not None)
             elif method == "telegram_stars":
@@ -83,10 +84,10 @@ class PaymentManager:
     def labels(self, platform: str, total_rub: int) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
         for method in self.available_methods(platform):
-            if method == "yoomoney_card":
-                label = f"💳 Карта (ЮMoney) · {money(total_rub)}"
-            elif method == "yoomoney_qr":
-                label = f"📱 QR / СБП (ЮMoney) · {money(total_rub)}"
+            if method == "platega_card":
+                label = f"💳 Карта (Platega) · {money(total_rub)}"
+            elif method == "platega_qr":
+                label = f"📱 QR / СБП (Platega) · {money(total_rub)}"
             elif method == "telegram_stars":
                 label = f"⭐ Звёзды Telegram · {stars_for_rub(self.settings.stars_per_rub, total_rub)} ⭐"
             elif method == "cryptobot":
@@ -98,22 +99,35 @@ class PaymentManager:
 
     async def create_payment(self, method: str, order, return_url: str) -> tuple[str, str]:
         """Создаёт удалённый платёж (кроме Telegram Stars). Возвращает (payment_id, payment_url)."""
-        if method in ("yoomoney_card", "yoomoney_qr"):
-            if not self.yookassa:
-                raise PaymentError("ЮMoney/ЮKassa не настроена: добавьте YOOKASSA_SHOP_ID и YOOKASSA_SECRET_KEY")
-            data = await self.yookassa.create_payment(
+        if method in PLATEGA_PAYMENT_METHODS:
+            if not self.platega:
+                raise PaymentError(
+                    "Platega не настроена: добавьте PLATEGA_MERCHANT_ID и PLATEGA_SECRET"
+                )
+            platform = ""
+            if "platform" in order.keys():
+                platform = str(order["platform"] or "").strip().lower()
+            buyer_email = (
+                f"{int(order['user_id'])}@telegram.org"
+                if platform == "telegram"
+                else f"{int(order['user_id'])}@mail.ru"
+            )
+            data = await self.platega.create_payment(
                 amount_rub=int(order["total"]),
                 description=f"Заказ #{int(order['id'])}",
                 return_url=return_url,
-                metadata={"order_id": str(order["id"]), "user_id": str(order["user_id"])},
-                payment_method_type="sbp" if method == "yoomoney_qr" else None,
+                payment_method=PLATEGA_PAYMENT_METHODS[method],
+                order_id=int(order["id"]),
+                user_id=int(order["user_id"]),
+                buyer_email=buyer_email,
             )
-            if data.get("status") == "succeeded":
-                return str(data.get("id") or ""), ""
-            url = (data.get("confirmation") or {}).get("confirmation_url")
-            if not url:
-                raise PaymentError("ЮKassa не вернула ссылку на оплату")
-            return str(data["id"]), str(url)
+            transaction_id = data.get("transactionId") or data.get("id")
+            if not transaction_id:
+                raise PaymentError("Platega не вернула идентификатор платежа")
+            url = data.get("redirect") or ""
+            if not url and str(data.get("status") or "").upper() != "CONFIRMED":
+                raise PaymentError("Platega не вернула ссылку на оплату")
+            return str(transaction_id), str(url)
         if method == "cryptobot":
             if not self.cryptobot:
                 raise PaymentError("CryptoBot не настроен: добавьте CRYPTOBOT_TOKEN")
@@ -137,14 +151,14 @@ class PaymentManager:
     async def check_order(self, order) -> str:
         """Возвращает paid / pending / canceled для удалённых платежей."""
         provider = order["payment_provider"] if "payment_provider" in order.keys() else ""
-        if provider in ("yoomoney_card", "yoomoney_qr"):
-            if not self.yookassa or not order["payment_id"]:
+        if provider in PLATEGA_PAYMENT_METHODS:
+            if not self.platega or not order["payment_id"]:
                 return "pending"
-            data = await self.yookassa.get_payment(str(order["payment_id"]))
-            status = data.get("status")
-            if status == "succeeded":
+            data = await self.platega.get_transaction(str(order["payment_id"]))
+            status = str(data.get("status") or "").upper()
+            if status == "CONFIRMED":
                 return "paid"
-            if status == "canceled":
+            if status in ("CANCELED", "CHARGEBACKED"):
                 return "canceled"
             return "pending"
         if provider == "cryptobot":
@@ -164,7 +178,7 @@ class PaymentManager:
         return "pending"
 
     async def close(self) -> None:
-        if self.yookassa is not None:
-            await self.yookassa.close()
+        if self.platega is not None:
+            await self.platega.close()
         if self.cryptobot is not None:
             await self.cryptobot.close()

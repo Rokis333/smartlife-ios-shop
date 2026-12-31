@@ -194,7 +194,7 @@ def cart_screen(
         pay_label = (
             f"💳 Оплатить {money(totals.total)}" if totals.total > 0 else "✅ Получить бесплатно"
         )
-        payment_methods = [("yoomoney_card", pay_label)]
+        payment_methods = [("platega_card", pay_label)]
     for method, label in payment_methods:
         rows.append([btn(label, f"cart:pay:{method}")])
     rows.append([btn("🛍 Каталог", "catalog"), btn("🧹 Очистить", "cart:clear")])
@@ -308,7 +308,7 @@ def order_detail_screen(
         else:
             lines += ["", "После оплаты бот пришлёт ссылки на установку и инструкции."]
             if order["payment_url"]:
-                label = "📱 Открыть QR / СБП" if provider == "yoomoney_qr" else "💳 Перейти к оплате"
+                label = "📱 Открыть QR / СБП" if provider == "platega_qr" else "💳 Перейти к оплате"
                 rows.append([btn(label, url=str(order["payment_url"]))])
             rows.append([btn("🔄 Я оплатил(а) — проверить", f"order:check:{int(order['id'])}")])
     elif status == "paid":
@@ -336,7 +336,7 @@ def payment_pending_screen(order, content: Content) -> tuple[str, InlineKeyboard
     )
     rows: list[list[InlineKeyboardButton]] = []
     if order["payment_url"]:
-        if provider == "yoomoney_qr":
+        if provider == "platega_qr":
             label_btn = f"📱 Открыть QR / СБП · {money(order['total'])}"
         elif provider == "cryptobot":
             label_btn = f"🪙 Оплатить в CryptoBot · {money(order['total'])}"

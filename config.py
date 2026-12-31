@@ -103,15 +103,15 @@ class Settings:
     catalog_path: Path = BASE_DIR / "data" / "catalog.json"
     content_path: Path = BASE_DIR / "data" / "content.json"
     payment_mode: str = "demo"  # demo | live
-    yookassa_shop_id: str = ""
-    yookassa_secret_key: str = ""
-    yookassa_api_url: str = "https://api.yookassa.ru/v3"
+    platega_merchant_id: str = ""
+    platega_secret: str = ""
+    platega_api_url: str = "https://api.payplatform.cc"
     cryptobot_token: str = ""
     cryptobot_api_url: str = "https://pay.crypt.bot/api"
     stars_per_rub: float = 0.5
-    telegram_payment_methods: str = "yoomoney_card,yoomoney_qr,telegram_stars,cryptobot"
-    vk_payment_methods: str = "yoomoney_card,yoomoney_qr,vk_pay"
-    max_payment_methods: str = "yoomoney_card,yoomoney_qr,max_pay"
+    telegram_payment_methods: str = "platega_card,platega_qr,telegram_stars,cryptobot"
+    vk_payment_methods: str = "platega_card,platega_qr,vk_pay"
+    max_payment_methods: str = "platega_card,platega_qr,max_pay"
     payment_poll_interval: int = 10
     link_ttl_hours: int = 24
     code_ttl_minutes: int = 10
@@ -164,15 +164,15 @@ class Settings:
             catalog_path=_resolve_path(os.getenv("CATALOG_PATH"), BASE_DIR / "data" / "catalog.json"),
             content_path=_resolve_path(os.getenv("CONTENT_PATH"), BASE_DIR / "data" / "content.json"),
             payment_mode=mode,
-            yookassa_shop_id=(os.getenv("YOOKASSA_SHOP_ID") or os.getenv("YOOMONEY_SHOP_ID") or "").strip(),
-            yookassa_secret_key=(os.getenv("YOOKASSA_SECRET_KEY") or os.getenv("YOOMONEY_SECRET_KEY") or "").strip(),
-            yookassa_api_url=(os.getenv("YOOKASSA_API_URL") or "https://api.yookassa.ru/v3").strip().rstrip("/"),
+            platega_merchant_id=(os.getenv("PLATEGA_MERCHANT_ID") or "").strip(),
+            platega_secret=(os.getenv("PLATEGA_SECRET") or "").strip(),
+            platega_api_url=(os.getenv("PLATEGA_API_URL") or "https://api.payplatform.cc").strip().rstrip("/"),
             cryptobot_token=(os.getenv("CRYPTOBOT_TOKEN") or "").strip(),
             cryptobot_api_url=(os.getenv("CRYPTOBOT_API_URL") or "https://pay.crypt.bot/api").strip().rstrip("/"),
             stars_per_rub=_parse_float(os.getenv("STARS_PER_RUB"), 0.5, "STARS_PER_RUB"),
-            telegram_payment_methods=(os.getenv("TELEGRAM_PAYMENT_METHODS") or "yoomoney_card,yoomoney_qr,telegram_stars,cryptobot").strip(),
-            vk_payment_methods=(os.getenv("VK_PAYMENT_METHODS") or "yoomoney_card,yoomoney_qr,vk_pay").strip(),
-            max_payment_methods=(os.getenv("MAX_PAYMENT_METHODS") or "yoomoney_card,yoomoney_qr,max_pay").strip(),
+            telegram_payment_methods=(os.getenv("TELEGRAM_PAYMENT_METHODS") or "platega_card,platega_qr,telegram_stars,cryptobot").strip(),
+            vk_payment_methods=(os.getenv("VK_PAYMENT_METHODS") or "platega_card,platega_qr,vk_pay").strip(),
+            max_payment_methods=(os.getenv("MAX_PAYMENT_METHODS") or "platega_card,platega_qr,max_pay").strip(),
             payment_poll_interval=_parse_int(os.getenv("PAYMENT_POLL_INTERVAL"), 10, "PAYMENT_POLL_INTERVAL", 5),
             link_ttl_hours=_parse_int(os.getenv("LINK_TTL_HOURS"), 24, "LINK_TTL_HOURS", 1),
             code_ttl_minutes=_parse_int(os.getenv("CODE_TTL_MINUTES"), 10, "CODE_TTL_MINUTES", 1),
@@ -190,8 +190,8 @@ class Settings:
         )
 
     @property
-    def yookassa_configured(self) -> bool:
-        return bool(self.yookassa_shop_id and self.yookassa_secret_key)
+    def platega_configured(self) -> bool:
+        return bool(self.platega_merchant_id and self.platega_secret)
 
     @property
     def cryptobot_configured(self) -> bool:
@@ -206,7 +206,7 @@ class Settings:
         if not self.admin_ids:
             errors.append("ADMIN_IDS не заполнен — админ-раздел будет недоступен")
         if self.payment_mode == "live" and not (
-            self.yookassa_configured or self.cryptobot_configured or self.stars_per_rub > 0
+            self.platega_configured or self.cryptobot_configured or self.stars_per_rub > 0
         ):
             errors.append("Для PAYMENT_MODE=live не настроен ни один способ оплаты")
         return errors

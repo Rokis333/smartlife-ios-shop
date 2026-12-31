@@ -7,7 +7,7 @@ from db import Database
 from payment_manager import PaymentManager
 from payments import (
     CryptoBotClient,
-    YooKassaClient,
+    PlategaClient,
     method_label,
     stars_for_rub,
 )
@@ -38,19 +38,19 @@ def test_platform_ids_do_not_collide():
 def test_stars_for_rub_and_labels():
     assert stars_for_rub(0.5, 249) == 125
     assert stars_for_rub(1, 1) == 1
-    assert method_label("yoomoney_qr") == "QR / СБП (ЮMoney)"
+    assert method_label("platega_qr") == "QR / СБП (Platega)"
 
 
 def test_payment_manager_methods_per_platform():
     demo = PaymentManager(Settings())
     assert demo.available_methods("telegram") == [
-        "yoomoney_card", "yoomoney_qr", "telegram_stars", "cryptobot"
+        "platega_card", "platega_qr", "telegram_stars", "cryptobot"
     ]
-    assert demo.available_methods("vk") == ["yoomoney_card", "yoomoney_qr"]
-    assert demo.available_methods("max") == ["yoomoney_card", "yoomoney_qr"]
+    assert demo.available_methods("vk") == ["platega_card", "platega_qr"]
+    assert demo.available_methods("max") == ["platega_card", "platega_qr"]
     labels = dict(demo.labels("telegram", 249))
     assert "125 ⭐" in labels["telegram_stars"]
-    assert "ЮMoney" in labels["yoomoney_card"]
+    assert "Platega" in labels["platega_card"]
     assert "CryptoBot" in labels["cryptobot"]
     asyncio.run(demo.close())
 
@@ -64,22 +64,22 @@ def test_payment_manager_methods_per_platform():
     live_all = PaymentManager(
         Settings(
             payment_mode="live",
-            yookassa_shop_id="shop",
-            yookassa_secret_key="secret",
+            platega_merchant_id="merchant",
+            platega_secret="secret",
             cryptobot_token="token",
             stars_per_rub=0,
         )
     )
     assert live_all.available_methods("telegram") == [
-        "yoomoney_card", "yoomoney_qr", "cryptobot"
+        "platega_card", "platega_qr", "cryptobot"
     ]
-    assert live_all.available_methods("vk") == ["yoomoney_card", "yoomoney_qr"]
-    assert live_all.available_methods("max") == ["yoomoney_card", "yoomoney_qr"]
+    assert live_all.available_methods("vk") == ["platega_card", "platega_qr"]
+    assert live_all.available_methods("max") == ["platega_card", "platega_qr"]
     asyncio.run(live_all.close())
 
 
 def test_platform_native_payment_hooks():
-    manager = PaymentManager(Settings(payment_mode="live", stars_per_rub=0, vk_payment_methods="yoomoney_card,yoomoney_qr,vk_pay"))
+    manager = PaymentManager(Settings(payment_mode="live", stars_per_rub=0, vk_payment_methods="platega_card,platega_qr,vk_pay"))
     assert "vk_pay" not in manager.available_methods("vk")
 
     async def create_vk(order, return_url):
@@ -97,13 +97,19 @@ def test_platform_native_payment_hooks():
     asyncio.run(manager.close())
 
 
-def test_yookassa_card_and_sbp_payloads():
-    client = YooKassaClient("shop", "secret")
+def test_platega_card_and_sbp_payloads():
+    client = PlategaClient("merchant", "secret")
     calls = []
 
-    async def fake_request(method, path, payload=None, headers=None):
-        calls.append({"method": method, "path": path, "payload": payload, "headers": headers})
-        return {"id": "pay-1", "status": "pending", "confirmation": {"confirmation_url": "https://pay.example/1"}}
+    async def fake_request(method, path, payload=None):
+        calls.append({"method": method, "path": path, "payload": payload})
+        if path == "/transaction/process":
+            return {
+                "transactionId": "tx-1",
+                "redirect": "https://pay.example/1",
+                "status": "PENDING",
+            }
+        return {"id": "tx-1", "status": "CONFIRMED"}
 
     client._request = fake_request
     result = asyncio.run(
@@ -111,25 +117,83 @@ def test_yookassa_card_and_sbp_payloads():
             amount_rub=249,
             description="Заказ #1",
             return_url="https://t.me/bot?start=order_1",
-            payment_method_type="sbp",
+            payment_method=2,
+            order_id=1,
+            user_id=10,
+            buyer_email="10@telegram.org",
         )
     )
-    assert result["id"] == "pay-1"
+    assert result["transactionId"] == "tx-1"
+    assert calls[0]["method"] == "POST"
+    assert calls[0]["path"] == "/transaction/process"
     payload = calls[0]["payload"]
-    assert payload["amount"] == {"value": "249.00", "currency": "RUB"}
-    assert payload["confirmation"] == {"type": "redirect", "return_url": "https://t.me/bot?start=order_1"}
-    assert payload["payment_method_data"] == {"type": "sbp"}
-    assert calls[0]["headers"]["Idempotence-Key"]
+    assert payload["paymentMethod"] == 2
+    assert payload["paymentDetails"] == {"amount": 249, "currency": "RUB"}
+    assert payload["return"] == "https://t.me/bot?start=order_1"
+    assert payload["failedUrl"] == "https://t.me/bot?start=order_1"
+    assert payload["payload"] == "order:1"
+    assert payload["orderId"] == "1"
+    assert payload["metadata"] == {"user_email": "10@telegram.org", "userId": "10"}
 
     asyncio.run(
         client.create_payment(
             amount_rub=100,
             description="Заказ #2",
             return_url="https://t.me/bot?start=order_2",
+            payment_method=11,
+            order_id=2,
+            user_id=11,
+            buyer_email="11@telegram.org",
         )
     )
-    assert "payment_method_data" not in calls[1]["payload"]
+    assert calls[1]["payload"]["paymentMethod"] == 11
+
+    transaction = asyncio.run(client.get_transaction("tx-1"))
+    assert transaction["status"] == "CONFIRMED"
+    assert calls[2]["method"] == "GET" and calls[2]["path"] == "/transaction/tx-1"
     asyncio.run(client.close())
+
+
+def test_payment_manager_platega_create_and_status():
+    manager = PaymentManager(
+        Settings(
+            payment_mode="live",
+            platega_merchant_id="merchant",
+            platega_secret="secret",
+            stars_per_rub=0,
+            telegram_payment_methods="platega_card,platega_qr",
+        )
+    )
+    calls = []
+
+    async def fake_request(method, path, payload=None):
+        calls.append((method, path, payload))
+        if path == "/transaction/process":
+            return {"transactionId": "tx-9", "redirect": "https://pay.example/9"}
+        return {"id": "tx-9", "status": "CONFIRMED"}
+
+    manager.platega._request = fake_request
+    order = {
+        "id": 9,
+        "total": 500,
+        "user_id": 42,
+        "platform": "telegram",
+        "payment_provider": "platega_qr",
+        "payment_id": "tx-9",
+    }
+    assert asyncio.run(manager.create_payment("platega_qr", order, "https://t.me/bot")) == (
+        "tx-9",
+        "https://pay.example/9",
+    )
+    assert calls[0][2]["paymentMethod"] == 2
+    assert calls[0][2]["metadata"]["user_email"] == "42@telegram.org"
+    assert asyncio.run(manager.check_order(order)) == "paid"
+    async def canceled(method, path, payload=None):
+        return {"status": "CANCELED"}
+
+    manager.platega._request = canceled
+    assert asyncio.run(manager.check_order(order)) == "canceled"
+    asyncio.run(manager.close())
 
 
 def test_cryptobot_create_invoice_payload():
@@ -165,11 +229,11 @@ def test_cart_screen_renders_method_buttons(tmp_path):
         Content(),
         Settings(),
         1,
-        payment_methods=[("yoomoney_card", "Карта"), ("telegram_stars", "Звёзды")],
+        payment_methods=[("platega_card", "Карта"), ("telegram_stars", "Звёзды")],
     )
     buttons = [b for row in kb.inline_keyboard for b in row]
     cbs = [b.callback_data for b in buttons if b.callback_data]
-    assert "cart:pay:yoomoney_card" in cbs
+    assert "cart:pay:platega_card" in cbs
     assert "cart:pay:telegram_stars" in cbs
     db.close()
 

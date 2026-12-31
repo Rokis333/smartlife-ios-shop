@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import html
 import json
 import logging
@@ -16,6 +17,7 @@ from apple_accounts import group_items_by_apple_account
 from code_flow import notify_admins_code_request, public_code_state
 from config import Content, Settings
 from db import Database
+from services import activate_order
 from utils import format_dt, is_http_url, money, parse_iso, utcnow
 from yandex_disk import YandexDiskClient, YandexDiskError
 
@@ -1778,6 +1780,100 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    async def platega_callback(request: web.Request) -> web.Response:
+        if not settings.platega_configured:
+            return web.json_response(
+                {"ok": False, "message": "Platega не настроена"}, status=404
+            )
+        merchant = request.headers.get("X-MerchantId", "")
+        secret = request.headers.get("X-Secret", "")
+        if not (
+            hmac.compare_digest(merchant, settings.platega_merchant_id)
+            and hmac.compare_digest(secret, settings.platega_secret)
+        ):
+            log.warning("Platega callback rejected: invalid credentials")
+            return web.json_response({"ok": False}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "message": "Некорректный JSON"}, status=400
+            )
+        if not isinstance(data, dict):
+            return web.json_response({"ok": False}, status=400)
+        tx_id = str(data.get("id") or "").strip()
+        status = str(data.get("status") or "").upper()
+        if not tx_id:
+            return web.json_response(
+                {"ok": False, "message": "Не указан id платежа"}, status=400
+            )
+        order = db.get_order_by_payment_id(tx_id)
+        if not order:
+            payload = str(data.get("payload") or "")
+            if payload.startswith("order:"):
+                try:
+                    candidate = db.get_order(int(payload.split(":", 1)[1]))
+                except (TypeError, ValueError):
+                    candidate = None
+                if candidate and str(candidate["payment_id"] or "") == tx_id:
+                    order = candidate
+        if not order:
+            log.warning("Platega callback for unknown transaction %s", tx_id)
+            return web.json_response({"ok": True, "ignored": "unknown_transaction"})
+        try:
+            amount_ok = data.get("amount") is not None and abs(
+                float(data["amount"]) - float(order["total"])
+            ) < 0.01
+        except (TypeError, ValueError):
+            amount_ok = False
+        currency = str(data.get("currency") or "RUB").upper()
+        if currency != "RUB" or not amount_ok:
+            log.warning(
+                "Platega callback mismatch for order #%s: amount=%s currency=%s",
+                order["id"],
+                data.get("amount"),
+                currency,
+            )
+            return web.json_response(
+                {"ok": False, "message": "Сумма или валюта не совпадают"}, status=400
+            )
+        order_id = int(order["id"])
+        if status == "CONFIRMED":
+            if order["status"] == "paid":
+                return web.json_response({"ok": True})
+            if bot is not None:
+                await activate_order(
+                    bot,
+                    db,
+                    settings,
+                    content,
+                    order_id,
+                    payment_id=tx_id,
+                    allow_canceled=True,
+                )
+            else:
+                db.mark_order_paid(
+                    order_id,
+                    settings.support_days,
+                    tx_id,
+                    allow_canceled=True,
+                )
+            log.info("Platega confirmed order #%s", order_id)
+            return web.json_response({"ok": True})
+        if status == "CANCELED":
+            if order["status"] == "pending":
+                db.cancel_order(order_id)
+                log.info("Platega canceled order #%s", order_id)
+            return web.json_response({"ok": True})
+        if status in ("CHARGEBACKED", "PARTIALLY_REFUNDED", "DISPUTED"):
+            log.warning(
+                "Platega status %s for order #%s (tx %s)",
+                status,
+                order_id,
+                tx_id,
+            )
+        return web.json_response({"ok": True})
+
     async def guides(_: web.Request) -> web.Response:
         username = await _maybe_bot_username()
         body = (
@@ -1819,6 +1915,7 @@ def create_app(
     app.router.add_post("/api/orders/{token}/request-code", request_code)
     app.router.add_get("/api/orders/{token}/status", order_status)
     app.router.add_get("/api/orders/{token}/qr.svg", order_qr)
+    app.router.add_post("/api/payments/platega/callback", platega_callback)
     return app
 
 
