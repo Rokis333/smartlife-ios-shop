@@ -992,6 +992,7 @@ def create_app(
         bundle = str(item["bundle_id"] or "") or f"com.smartlife.{str(item['sku'] or item['product_id'])}"
         bundle = "".join(ch for ch in bundle if ch.isalnum() or ch in ".-_")
         version = str(item["version"] or "1.0")
+        bundle_version = str(item["bundle_version"] or "") or version
         plist = f'''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1008,7 +1009,7 @@ def create_app(
       <key>metadata</key>
       <dict>
         <key>bundle-identifier</key><string>{xml_escape(bundle)}</string>
-        <key>bundle-version</key><string>{xml_escape(version)}</string>
+        <key>bundle-version</key><string>{xml_escape(bundle_version)}</string>
         <key>kind</key><string>software</string>
         <key>title</key><string>{xml_escape(title)}</string>
       </dict>
@@ -1042,8 +1043,27 @@ def create_app(
             return web.Response(status=502, text="Не удалось получить ссылку на файл. Попробуйте позже.")
         raise web.HTTPFound(href)
 
-    async def icon(_: web.Request) -> web.Response:
-        return web.Response(body=_ICON_PNG, content_type="image/png")
+    async def icon(request: web.Request) -> web.Response:
+        order = _find_order(request)
+        if not order or order["status"] != "paid" or _link_expired(order, settings):
+            raise web.HTTPNotFound()
+        try:
+            pid = int(request.match_info["product_id"])
+        except (KeyError, ValueError):
+            raise web.HTTPNotFound()
+        item = _find_item(order, pid)
+        if not item:
+            raise web.HTTPNotFound()
+        sku = "".join(ch for ch in str(item["sku"] or "").lower() if ch.isalnum() or ch in "-_")
+        icons_dir = Path(__file__).resolve().parent / "static" / "app_icons"
+        icon_path = icons_dir / f"{sku}.png" if sku else None
+        if icon_path and icon_path.is_file():
+            body = icon_path.read_bytes()
+        elif (icons_dir / "_default.png").is_file():
+            body = (icons_dir / "_default.png").read_bytes()
+        else:
+            body = _ICON_PNG
+        return web.Response(body=body, content_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
 
     async def request_code(request: web.Request) -> web.Response:
         token = request.match_info.get("token", "")

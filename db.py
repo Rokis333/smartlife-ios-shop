@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS products (
     masked_name TEXT NOT NULL DEFAULT '',
     yandex_path TEXT NOT NULL DEFAULT '',
     bundle_id TEXT NOT NULL DEFAULT '',
+    bundle_version TEXT NOT NULL DEFAULT '',
     instruction TEXT NOT NULL DEFAULT '',
     is_hit INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
@@ -123,6 +124,7 @@ PRODUCT_FIELDS = {
     "install_url",
     "yandex_path",
     "bundle_id",
+    "bundle_version",
     "instruction",
     "is_hit",
     "is_active",
@@ -169,6 +171,7 @@ class Database:
                 "masked_name": "TEXT NOT NULL DEFAULT ''",
                 "yandex_path": "TEXT NOT NULL DEFAULT ''",
                 "bundle_id": "TEXT NOT NULL DEFAULT ''",
+                "bundle_version": "TEXT NOT NULL DEFAULT ''",
             }.items():
                 if name not in product_columns:
                     self._conn.execute(f"ALTER TABLE products ADD COLUMN {name} {ddl}")
@@ -294,8 +297,8 @@ class Database:
                     """
                     INSERT INTO products(
                         sku, category_id, name, masked_name, version, ios_min, note, price_rub,
-                        install_url, yandex_path, bundle_id, instruction, is_hit, is_active, sort, created_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        install_url, yandex_path, bundle_id, bundle_version, instruction, is_hit, is_active, sort, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(sku) DO UPDATE SET
                         category_id = excluded.category_id,
                         name = excluded.name,
@@ -307,6 +310,7 @@ class Database:
                         install_url = excluded.install_url,
                         yandex_path = excluded.yandex_path,
                         bundle_id = excluded.bundle_id,
+                        bundle_version = excluded.bundle_version,
                         instruction = excluded.instruction,
                         is_hit = excluded.is_hit,
                         is_active = excluded.is_active,
@@ -324,6 +328,7 @@ class Database:
                         str(product.get("install_url") or ""),
                         str(product.get("yandex_path") or ""),
                         str(product.get("bundle_id") or ""),
+                        str(product.get("bundle_version") or ""),
                         str(product.get("instruction") or ""),
                         int(bool(product.get("is_hit"))),
                         int(bool(product.get("is_active", True))),
@@ -364,6 +369,7 @@ class Database:
         masked_name: str = "",
         yandex_path: str = "",
         bundle_id: str = "",
+        bundle_version: str = "",
         is_hit: bool = False,
         sort: int = 100,
     ) -> int:
@@ -374,8 +380,8 @@ class Database:
                 """
                 INSERT INTO products(
                     sku, category_id, name, masked_name, version, ios_min, note, price_rub,
-                    install_url, yandex_path, bundle_id, instruction, is_hit, is_active, sort, created_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    install_url, yandex_path, bundle_id, bundle_version, instruction, is_hit, is_active, sort, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     sku,
@@ -389,6 +395,7 @@ class Database:
                     install_url,
                     yandex_path,
                     bundle_id,
+                    bundle_version,
                     instruction,
                     int(bool(is_hit)),
                     int(sort),
@@ -768,7 +775,7 @@ class Database:
             """
             SELECT oi.product_id, oi.name, oi.price_rub,
                    p.sku, p.version, p.ios_min, p.note, p.masked_name,
-                   p.install_url, p.yandex_path, p.bundle_id, p.instruction,
+                   p.install_url, p.yandex_path, p.bundle_id, p.bundle_version, p.instruction,
                    p.is_active, p.category_id
             FROM order_items oi
             LEFT JOIN products p ON p.id = oi.product_id
