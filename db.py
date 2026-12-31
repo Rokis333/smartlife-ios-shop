@@ -124,12 +124,25 @@ CREATE TABLE IF NOT EXISTS code_request_messages (
     UNIQUE(request_id, admin_id, chat_id, message_id)
 );
 
+CREATE TABLE IF NOT EXISTS support_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    user_message_id INTEGER,
+    admin_id INTEGER NOT NULL,
+    admin_chat_id INTEGER NOT NULL,
+    admin_message_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(admin_chat_id, admin_message_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id, sort, id);
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_code_requests ON code_requests(order_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_code_request_messages_lookup
     ON code_request_messages(chat_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_support_messages_lookup
+    ON support_messages(admin_chat_id, admin_message_id);
 """
 
 PRODUCT_FIELDS = {
@@ -1257,6 +1270,47 @@ class Database:
             JOIN code_requests cr ON cr.id = crm.request_id
             WHERE crm.chat_id = ? AND crm.message_id = ?
             ORDER BY crm.id DESC LIMIT 1
+            """,
+            (int(chat_id), int(message_id)),
+        ).fetchone()
+
+    # ---------- support ----------
+
+    def save_support_message(
+        self,
+        user_id: int,
+        user_message_id: int | None,
+        admin_id: int,
+        admin_chat_id: int,
+        admin_message_id: int,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO support_messages (
+                    user_id, user_message_id, admin_id,
+                    admin_chat_id, admin_message_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(user_id),
+                    int(user_message_id) if user_message_id is not None else None,
+                    int(admin_id),
+                    int(admin_chat_id),
+                    int(admin_message_id),
+                    to_iso(utcnow()),
+                ),
+            )
+
+    def find_support_request(
+        self, chat_id: int, message_id: int
+    ) -> sqlite3.Row | None:
+        return self._conn.execute(
+            """
+            SELECT * FROM support_messages
+            WHERE admin_chat_id = ? AND admin_message_id = ?
+            ORDER BY id DESC LIMIT 1
             """,
             (int(chat_id), int(message_id)),
         ).fetchone()

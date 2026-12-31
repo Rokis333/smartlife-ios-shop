@@ -71,6 +71,23 @@ class ReplyToCodeRequest(BaseFilter):
         return {"code_request": request}
 
 
+class ReplyToSupport(BaseFilter):
+    """Срабатывает, если админ ответил (reply) на уведомление об обращении в поддержку."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def __call__(self, message: Message) -> bool | dict:
+        reply = getattr(message, "reply_to_message", None)
+        chat = getattr(message, "chat", None)
+        if not reply or not chat:
+            return False
+        ticket = self.db.find_support_request(int(chat.id), int(reply.message_id))
+        if not ticket:
+            return False
+        return {"support_ticket": ticket}
+
+
 class AddProduct(StatesGroup):
     category = State()
     name = State()
@@ -310,6 +327,29 @@ def build_admin_router(
     async def msg_reply_code(message: Message, state: FSMContext, code_request) -> None:
         await state.clear()
         await apply_code_to_request(message, int(code_request["id"]), message.text or "")
+
+    @router.message(ReplyToSupport(db), F.text, ~F.text.startswith("/"))
+    async def msg_reply_support(
+        message: Message, state: FSMContext, support_ticket
+    ) -> None:
+        await state.clear()
+        user_id = int(support_ticket["user_id"])
+        text = (message.text or "").strip()
+        if not text:
+            await message.answer("Отправьте ответ пользователю текстом.")
+            return
+        try:
+            await message.bot.send_message(
+                chat_id=user_id,
+                text=f"💬 <b>Ответ поддержки</b>\n{esc(text)}",
+            )
+        except Exception:
+            log.exception("Failed to send support reply to user %s", user_id)
+            await message.answer(
+                "Не удалось отправить ответ пользователю — возможно, он заблокировал бота."
+            )
+            return
+        await message.answer("✅ Ответ отправлен пользователю.")
 
     @router.message(Command("promo"))
     async def cmd_promo(message: Message, state: FSMContext) -> None:
