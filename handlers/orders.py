@@ -5,6 +5,8 @@ import logging
 from aiogram import F, Router
 from aiogram.types import CallbackQuery, Message, PreCheckoutQuery
 
+from apple_accounts import group_items_by_apple_account
+from code_flow import notify_admins_code_request
 from config import Content, Settings
 from db import Database
 from handlers.common import edit_screen
@@ -15,7 +17,7 @@ from screens import (
     profile_screen,
 )
 from services import activate_order, send_order_links, send_stars_invoice
-from utils import esc, parse_iso, utcnow
+from utils import format_dt, parse_iso, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -168,43 +170,48 @@ def build_orders_router(db: Database, settings: Settings, content: Content) -> R
         if order["status"] != "paid":
             await callback.answer("Заказ ещё не оплачен", show_alert=True)
             return
-        if not db.add_code_request(order_id, user_id):
+        groups = group_items_by_apple_account(db.get_order_items(order_id), settings)
+        if len(groups) > 1:
+            await callback.answer(
+                "В заказе несколько Apple ID. Откройте страницу заказа и запросите код под нужным Apple ID.",
+                show_alert=True,
+            )
+            return
+        if not groups:
+            await callback.answer("В заказе нет приложений для запроса кода.", show_alert=True)
+            return
+        group = groups[0]
+        req = db.create_code_request(
+            order_id,
+            user_id,
+            apple_account=group.login,
+            ttl_minutes=settings.code_ttl_minutes,
+        )
+        if req is None:
             await callback.answer(
                 "Слишком много запросов по этому заказу. Попробуйте позже или напишите в поддержку.",
                 show_alert=True,
             )
             return
+        request_id = int(req["id"])
         if not settings.admin_ids:
             await callback.answer(
-                "Запрос принят, но поддержка пока не настроена. Напишите нам позже.",
+                f"Запрос №{request_id} принят, но поддержка пока не настроена. Напишите нам позже.",
                 show_alert=True,
             )
             return
-        user = callback.from_user
-        items = db.get_order_items(order_id)
-        names = ", ".join(str(item["name"]) for item in items)
-        text = (
-            f"🔐 <b>Запрос кода подтверждения</b>\n"
-            f"Заказ: #{order_id}\n"
-            f"Приложения: {esc(names)}\n"
-            f"Пользователь: {esc(user.full_name or '—')} (@{esc(user.username or '—')}, id <code>{user.id}</code>)"
-        )
-        sent_any = False
-        for admin_id in settings.admin_ids:
-            try:
-                await callback.bot.send_message(admin_id, text)
-                sent_any = True
-            except Exception:
-                log.exception("Could not notify admin %s about code request", admin_id)
-        if not sent_any:
+        notified = await notify_admins_code_request(callback.bot, db, settings, request_id)
+        if not notified:
             await callback.answer(
                 "Не удалось передать запрос. Напишите в поддержку напрямую.", show_alert=True
             )
             return
+        expires_text = format_dt(req["expires_at"]) if req["expires_at"] else ""
         await callback.answer("Запрос отправлен в поддержку")
+        expires_line = f" Действует до {expires_text}." if expires_text else ""
         await callback.message.answer(
-            f"📨 Запрос на код по заказу #{order_id} отправлен. "
-            "Поддержка пришлёт код в этот чат в рабочее время."
+            f"📨 Запрос на код №{request_id} по заказу #{order_id} отправлен.{expires_line}\n"
+            "Код появится на странице заказа — откройте её с того iPhone, куда устанавливаете приложение."
         )
 
     @router.callback_query(F.data.startswith("order:"))

@@ -16,6 +16,12 @@ from aiogram.types import (
     TelegramObject,
 )
 
+from code_flow import (
+    fulfillment_error_text,
+    fulfillment_success_text,
+    normalize_verification_code,
+    refresh_admin_code_messages,
+)
 from config import Content, Settings
 from db import Database
 from handlers.common import edit_screen
@@ -48,6 +54,23 @@ class IsAdmin(BaseFilter):
         return bool(user is not None and user.id in self.admin_ids)
 
 
+class ReplyToCodeRequest(BaseFilter):
+    """Срабатывает, если админ ответил (reply) на сообщение бота о заявке на код."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def __call__(self, message: Message) -> bool | dict:
+        reply = getattr(message, "reply_to_message", None)
+        chat = getattr(message, "chat", None)
+        if not reply or not chat:
+            return False
+        request = self.db.find_code_request_by_message(int(chat.id), int(reply.message_id))
+        if not request:
+            return False
+        return {"code_request": request}
+
+
 class AddProduct(StatesGroup):
     category = State()
     name = State()
@@ -73,6 +96,23 @@ def build_admin_router(
             inline_keyboard=[[InlineKeyboardButton(text="✖️ Отмена", callback_data="adm:add:cancel")]]
         )
 
+    async def apply_code_to_request(message: Message, request_id: int, raw_code: str) -> None:
+        code = normalize_verification_code(raw_code)
+        if not code:
+            await message.answer(
+                "Код должен состоять из 6 цифр. Попробуйте ещё раз или введите "
+                f"<code>/code {int(request_id)} 123456</code>."
+            )
+            return
+        status, request = db.fulfill_code_request(request_id, code, int(message.from_user.id))
+        if status not in ("ok", "updated") or request is None:
+            await message.answer(fulfillment_error_text(status, request_id))
+            return
+        await message.answer(
+            fulfillment_success_text(request, updated=(status == "updated"))
+        )
+        await refresh_admin_code_messages(message.bot, db, settings, request_id)
+
     def admin_menu_text() -> str:
         stats = db.get_stats()
         return "\n".join(
@@ -92,7 +132,7 @@ def build_admin_router(
                 "/promo КОД ПРОЦЕНТ [ЛИМИТ] — создать промокод",
                 "/setlink ID URL — заменить ссылку на установку",
                 "/setprice ID ЦЕНА — изменить цену",
-                "/code ID КОД — передать код подтверждения Apple ID на страницу заказа",
+                "/code ID_ЗАЯВКИ КОД — выдать код подтверждения (или ответьте на уведомление кодом)",
                 "/hide ID · /show ID · /sethit ID 1|0",
                 "/cancel — отменить действие",
             ]
@@ -250,25 +290,18 @@ def build_admin_router(
         await state.clear()
         parts = (message.text or "").split()
         if len(parts) != 3 or not parts[1].isdigit():
-            await message.answer("Использование: <code>/code ID 123456</code> — код появится на странице заказа.")
-            return
-        order_id = int(parts[1])
-        code = parts[2].strip()
-        order = db.get_order(order_id)
-        if not order:
-            await message.answer("Заказ с таким ID не найден.")
-            return
-        if not db.set_order_code(order_id, code):
-            await message.answer("Не удалось сохранить код. Проверьте формат.")
-            return
-        link = ""
-        if settings.public_base_url and order["public_token"]:
-            link = (
-                f"\nСтраница заказа: {settings.public_base_url}/payment/return?orderId={order['public_token']}"
+            await message.answer(
+                "Использование: <code>/code ID_ЗАЯВКИ 123456</code>\n"
+                "ID заявки указан в уведомлении о запросе кода. "
+                "Также можно просто ответить на это уведомление кодом из 6 цифр."
             )
-        await message.answer(
-            f"✅ Код для заказа #{order_id} сохранён — покупатель увидит его на странице заказа.{esc(link)}"
-        )
+            return
+        await apply_code_to_request(message, int(parts[1]), parts[2])
+
+    @router.message(ReplyToCodeRequest(db), F.text, ~F.text.startswith("/"))
+    async def msg_reply_code(message: Message, state: FSMContext, code_request) -> None:
+        await state.clear()
+        await apply_code_to_request(message, int(code_request["id"]), message.text or "")
 
     @router.message(Command("promo"))
     async def cmd_promo(message: Message, state: FSMContext) -> None:
@@ -515,6 +548,8 @@ def build_admin_router(
             f"Пользователь: {user_line}",
             f"Создан: {format_dt(order['created_at'])}",
         ]
+        if order["apple_account"]:
+            lines.append(f"Apple ID: <code>{esc(order['apple_account'])}</code>")
         if order["paid_at"]:
             lines.append(f"Оплачен: {format_dt(order['paid_at'])}")
         if order["support_until"]:

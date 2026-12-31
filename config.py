@@ -114,6 +114,7 @@ class Settings:
     max_payment_methods: str = "yoomoney_card,yoomoney_qr,max_pay"
     payment_poll_interval: int = 10
     link_ttl_hours: int = 24
+    code_ttl_minutes: int = 10
     support_days: int = 14
     proxy_url: str = ""
     public_base_url: str = ""
@@ -174,6 +175,7 @@ class Settings:
             max_payment_methods=(os.getenv("MAX_PAYMENT_METHODS") or "yoomoney_card,yoomoney_qr,max_pay").strip(),
             payment_poll_interval=_parse_int(os.getenv("PAYMENT_POLL_INTERVAL"), 10, "PAYMENT_POLL_INTERVAL", 5),
             link_ttl_hours=_parse_int(os.getenv("LINK_TTL_HOURS"), 24, "LINK_TTL_HOURS", 1),
+            code_ttl_minutes=_parse_int(os.getenv("CODE_TTL_MINUTES"), 10, "CODE_TTL_MINUTES", 1),
             support_days=_parse_int(os.getenv("SUPPORT_DAYS"), 14, "SUPPORT_DAYS", 1),
             proxy_url=(os.getenv("PROXY_URL") or "").strip(),
             public_base_url=_public_base_url(),

@@ -9,8 +9,11 @@ from pathlib import Path
 from urllib.parse import quote
 from xml.sax.saxutils import escape as xml_escape
 
+import qrcode
 from aiohttp import web
 
+from apple_accounts import group_items_by_apple_account
+from code_flow import notify_admins_code_request, public_code_state
 from config import Content, Settings
 from db import Database
 from utils import format_dt, is_http_url, money, parse_iso, utcnow
@@ -39,9 +42,10 @@ BASE_CSS = """
   --warn:#fbbf24;
 }
 * { box-sizing:border-box; }
-html { scroll-behavior:smooth; }
+html { -webkit-text-size-adjust:100%; }
 body {
   margin:0;
+  padding:0;
   color:var(--text);
   background:
     radial-gradient(1100px 560px at 86% -12%, rgba(37,99,235,.34), transparent 62%),
@@ -50,19 +54,30 @@ body {
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
   line-height:1.5;
   min-height:100vh;
+  min-height:100dvh;
+  overflow-x:clip;
 }
 a { color:var(--accent-2); }
+a:focus-visible, button:focus-visible { outline:2px solid #93c5fd; outline-offset:2px; }
+/* Telegram iOS in-app browser paints scrolled content above the webview under its top bar.
+   A sticky strip painted above the header covers that strip; in normal browsers it stays off-screen. */
+.browser-top-cover {
+  position:sticky; top:-240px; z-index:101;
+  height:240px; margin-top:-240px;
+  background:#040914; pointer-events:none;
+}
 .topbar {
-  position:sticky; top:0; z-index:60;
-  background:rgba(3,6,13,.8);
-  border-bottom:1px solid var(--line);
-  backdrop-filter:blur(14px);
+  position:sticky; top:0; z-index:100;
+  background:#040914;
+  border-bottom:1px solid rgba(96,165,250,.28);
+  box-shadow:0 8px 26px rgba(0,0,0,.38);
+  isolation:isolate;
 }
 .topbar-inner {
-  max-width:1120px; margin:0 auto; padding:13px 20px;
-  display:flex; align-items:center; justify-content:space-between; gap:16px;
+  max-width:1120px; min-height:60px; margin:0 auto; padding:8px 20px;
+  display:flex; align-items:center; justify-content:space-between; gap:14px;
 }
-.brand { display:flex; align-items:center; gap:10px; color:var(--text); text-decoration:none; font-weight:800; font-size:20px; letter-spacing:-.02em; }
+.brand { display:flex; align-items:center; gap:10px; flex:0 0 auto; color:var(--text); text-decoration:none; font-weight:800; font-size:20px; letter-spacing:-.02em; }
 .brand-mark {
   width:36px; height:36px; border-radius:11px; flex:0 0 auto;
   background:linear-gradient(145deg,#60a5fa,#1d4ed8);
@@ -70,20 +85,33 @@ a { color:var(--accent-2); }
   color:#fff; font-weight:900; font-size:13px;
   box-shadow:0 0 24px rgba(59,130,246,.45);
 }
-.nav { display:flex; align-items:center; gap:20px; font-size:14px; color:var(--muted); }
-.nav a { color:var(--muted); text-decoration:none; }
-.nav a:hover { color:var(--text); }
+.nav { display:flex; align-items:center; gap:16px; font-size:14px; font-weight:600; color:#dbeafe; }
+.nav a {
+  display:inline-flex; align-items:center; min-height:44px; padding:0 2px;
+  color:#dbeafe; text-decoration:none; font-size:14.5px; font-weight:600;
+  border-radius:999px; -webkit-tap-highlight-color:transparent;
+  transition:color .15s ease, background .15s ease;
+}
+.nav a:hover { color:#fff; }
+.nav .nav-primary {
+  color:#fff; font-size:16px; font-weight:800; letter-spacing:-.01em;
+  padding:8px 13px; background:rgba(59,130,246,.20);
+  border:1px solid rgba(96,165,250,.38);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
+}
+.nav .nav-primary:hover { background:rgba(59,130,246,.32); color:#fff; }
 .nav .pill-link {
   background:var(--card-2); border:1px solid var(--line);
   border-radius:999px; padding:9px 16px; color:var(--text); font-weight:600;
 }
 .container { max-width:1120px; margin:0 auto; padding:0 20px 56px; }
 .container.narrow { max-width:760px; }
+#catalog { scroll-margin-top:76px; }
 .page-hero {
   display:flex; align-items:center; justify-content:space-between; gap:20px;
   padding:34px 0 22px;
 }
-.page-hero h1 { font-size:36px; line-height:1.14; margin:0; letter-spacing:-.03em; }
+.page-hero h1 { font-size:36px; line-height:1.14; margin:0; letter-spacing:-.03em; text-wrap:balance; }
 .hero-art {
   width:96px; height:96px; border-radius:24px; flex:0 0 auto;
   background:linear-gradient(145deg,rgba(59,130,246,.38),rgba(10,22,44,.82));
@@ -134,6 +162,21 @@ a { color:var(--accent-2); }
   border:1px solid var(--line); border-radius:18px;
   background:rgba(5,12,25,.72); flex-wrap:wrap;
 }
+.app-row.app-link {
+  text-decoration:none; color:inherit; flex-wrap:nowrap; gap:12px;
+  padding:12px 14px; touch-action:manipulation;
+  transition:border-color .15s ease, background .15s ease, transform .15s ease;
+}
+.app-row.app-link:hover {
+  border-color:#3b82f6; background:rgba(12,27,52,.9); transform:translateY(-1px);
+}
+.app-row.app-link:active {
+  transform:translateY(0); background:rgba(17,36,68,.95);
+}
+.app-row.app-link .app-icon { width:52px; height:52px; border-radius:14px; }
+.app-row.app-link .app-meta { flex:1 1 0; min-width:0; }
+.app-row.app-link .sub { overflow-wrap:anywhere; }
+.app-row.app-link .app-open { margin-left:0; align-self:center; }
 .app-icon {
   width:56px; height:56px; border-radius:15px; flex:0 0 auto;
   background:linear-gradient(145deg,#1d4ed8,#60a5fa);
@@ -141,6 +184,36 @@ a { color:var(--accent-2); }
   font-size:22px; font-weight:800; color:#fff;
   box-shadow:0 10px 24px rgba(37,99,235,.3);
 }
+.app-icon-img {
+  display:block; object-fit:cover; background:#fff;
+  border:1px solid var(--line-soft); padding:0;
+}
+.app-open { margin-left:auto; color:#8fb0dd; font-size:26px; line-height:1; flex:0 0 auto; }
+.back-link {
+  display:inline-flex; align-items:center; gap:6px; min-height:44px;
+  color:#bfdbfe; font-size:14px; font-weight:600; text-decoration:none;
+}
+.back-link:hover { color:#fff; }
+.product-top { padding:14px 0 4px; }
+.product-card { display:flex; flex-direction:column; gap:16px; }
+.product-head { display:flex; gap:16px; align-items:center; flex-wrap:nowrap; }
+.product-icon {
+  width:92px; height:92px; border-radius:22px; object-fit:cover;
+  background:#fff; border:1px solid var(--line-soft); flex:0 0 auto;
+  box-shadow:0 16px 36px rgba(0,0,0,.35);
+}
+.product-info { flex:1 1 0; min-width:0; }
+.product-info h2 { margin:0; font-size:26px; line-height:1.15; letter-spacing:-.02em; overflow-wrap:anywhere; }
+.product-info .sub { color:var(--muted); font-size:13.5px; margin-top:5px; }
+.product-price { font-size:22px; font-weight:800; margin-top:8px; }
+.product-facts { display:flex; gap:8px; flex-wrap:wrap; }
+.product-note { margin:0; color:var(--muted); font-size:14px; }
+.product-actions { display:flex; gap:10px; flex-wrap:wrap; }
+.product-actions .btn {
+  flex:1 1 auto; min-height:44px; padding:10px 14px; font-size:14px;
+}
+.product-actions .btn.product-primary { flex-basis:100%; }
+.product-actions .btn.ghost { flex:1 1 0; min-width:0; }
 .app-meta { flex:1 1 210px; min-width:0; }
 .app-name-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .app-meta strong { font-size:18px; }
@@ -195,6 +268,50 @@ a { color:var(--accent-2); }
 .toast.error { color:#fee2e2; border-color:rgba(248,113,113,.65); background:rgba(32,10,10,.96); }
 .step-block { padding:24px 0; border-top:1px solid var(--line); }
 .step-block:first-of-type { border-top:none; padding-top:0; }
+.wizard-progress { display:flex; align-items:center; gap:10px; margin:0 0 16px; }
+.wizard-progress-track {
+  flex:1; height:6px; border-radius:999px; overflow:hidden;
+  background:rgba(96,165,250,.16);
+}
+.wizard-progress-fill {
+  height:100%; width:12.5%; border-radius:999px;
+  background:linear-gradient(90deg,#f97316,#fb923c);
+  transition:width .25s ease;
+}
+.wizard-progress-text { font-size:12px; font-weight:700; color:#bfdbfe; white-space:nowrap; }
+.wizard-step[hidden] { display:none; }
+.wizard-step { padding:0; border-top:none; }
+.wizard-nav {
+  display:flex; align-items:center; gap:10px;
+  margin-top:22px; padding-top:18px; border-top:1px solid var(--line);
+}
+.wizard-icon-btn {
+  flex:0 0 48px; width:48px; height:48px; padding:0;
+  display:inline-flex; align-items:center; justify-content:center;
+  border:1px solid var(--line); border-radius:14px;
+  background:rgba(59,130,246,.08); color:#dbeafe; cursor:pointer;
+  -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+  transition:border-color .15s ease, color .15s ease, background .15s ease, transform .1s ease;
+}
+.wizard-icon-btn:hover:not(:disabled) {
+  border-color:#3b82f6; color:#fff; background:rgba(59,130,246,.16);
+}
+.wizard-icon-btn:active:not(:disabled) { transform:translateY(1px); }
+.wizard-icon-btn:disabled { opacity:.3; cursor:default; }
+.wizard-icon-btn svg { width:22px; height:22px; flex:0 0 auto; }
+.wizard-next {
+  flex:1; min-height:54px; padding:12px 18px;
+  display:inline-flex; align-items:center; justify-content:center; gap:10px;
+  border:none; border-radius:16px; cursor:pointer;
+  font:inherit; font-size:17px; font-weight:800; letter-spacing:-.01em;
+  color:#1b1005; background:linear-gradient(135deg,#f97316,#fb923c);
+  box-shadow:0 10px 26px rgba(249,115,22,.34);
+  -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+  transition:filter .15s ease, transform .1s ease;
+}
+.wizard-next:hover { filter:brightness(1.06); }
+.wizard-next:active { transform:translateY(1px); }
+.wizard-next svg { width:20px; height:20px; flex:0 0 auto; }
 .step-head { display:flex; gap:14px; align-items:flex-start; }
 .step-num {
   width:40px; height:40px; border-radius:12px; flex:0 0 auto;
@@ -260,8 +377,22 @@ a { color:var(--accent-2); }
   padding:18px; margin:12px 0 0; background:rgba(37,99,235,.08);
 }
 .code-panel .label { font-size:11px; letter-spacing:.12em; color:var(--muted); font-weight:700; }
+.code-account { font-size:13px; color:#bfdbfe; margin:3px 0 0; word-break:break-all; }
 .code-value { font-size:34px; font-weight:800; letter-spacing:.2em; color:#93c5fd; min-height:46px; margin:6px 0; line-height:1.2; }
-.review-card { background:rgba(8,18,36,.86); border:1px solid var(--line); border-radius:18px; padding:18px 20px; margin:18px 0 4px 54px; }
+.code-waiting { display:none; flex-direction:column; align-items:center; gap:8px; padding:8px 0 4px; }
+.code-panel.is-waiting .code-waiting { display:flex; }
+.code-panel.is-waiting .code-value,
+.code-panel.is-waiting .code-hint,
+.code-panel.is-waiting .code-request-wrap { display:none; }
+.code-spinner {
+  width:38px; height:38px; border-radius:50%;
+  border:3px solid rgba(251,146,60,.22); border-top-color:#fb923c;
+  animation:codeSpin .85s linear infinite;
+}
+@keyframes codeSpin { to { transform:rotate(360deg); } }
+.code-waiting-title { font-size:16px; font-weight:700; color:var(--text); }
+.code-timer { font-size:13px; font-weight:700; color:#fdba74; font-variant-numeric:tabular-nums; }
+.review-card { background:rgba(8,18,36,.86); border:1px solid var(--line); border-radius:18px; padding:18px 20px; margin:0 0 16px; }
 .review-card h3 { margin:0 0 4px; font-size:17px; }
 .review-card .hint { color:var(--muted); font-size:13px; margin-bottom:12px; }
 .review-grid { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0 12px; }
@@ -278,7 +409,19 @@ a { color:var(--accent-2); }
   padding:10px 12px; font:inherit; font-size:14px;
 }
 .review-card textarea { min-height:76px; resize:vertical; }
-.link-box { display:none; margin-top:12px; padding:12px; border:1px solid var(--line); border-radius:12px; background:rgba(3,6,13,.8); word-break:break-all; font-size:13px; color:#bfdbfe; }
+.link-box { display:none; margin-top:12px; padding:16px; border:1px solid var(--line); border-radius:16px; background:rgba(3,6,13,.8); text-align:center; }
+.qr-caption { color:var(--muted); font-size:13px; margin-bottom:10px; }
+.qr-image {
+  width:min(220px, 70vw); height:auto; display:block; margin:0 auto 12px;
+  background:#fff; padding:10px; border-radius:14px;
+  box-shadow:0 10px 28px rgba(0,0,0,.35);
+}
+.link-url-label { color:var(--muted); font-size:12px; margin-bottom:4px; }
+.order-link {
+  display:inline-block; max-width:100%; color:#93c5fd; font-size:13px;
+  word-break:break-all; text-decoration:none;
+}
+.order-link:hover { text-decoration:underline; }
 .help-card { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
 .help-card p { margin:4px 0 0; color:var(--muted); font-size:14px; }
 .help-orb {
@@ -289,14 +432,6 @@ a { color:var(--accent-2); }
 .footer { border-top:1px solid var(--line); margin-top:28px; padding-top:20px; color:var(--muted); font-size:12px; display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; }
 .footer-left strong { color:var(--text); }
 .footer a { color:var(--muted); text-decoration:none; margin-right:12px; }
-.help-fab {
-  position:fixed; right:18px; bottom:18px; z-index:70;
-  display:inline-flex; align-items:center; gap:8px;
-  min-height:46px; padding:10px 16px; border-radius:999px;
-  background:linear-gradient(135deg,#1d4ed8,#3b82f6); color:#fff;
-  text-decoration:none; font-weight:700; font-size:14px;
-  box-shadow:0 12px 32px rgba(37,99,235,.45);
-}
 .notice { border-color:var(--line); }
 .notice .warnbox {
   border:1px solid rgba(251,191,36,.38); background:rgba(120,74,15,.22);
@@ -304,8 +439,12 @@ a { color:var(--accent-2); }
 }
 .pill-gray { display:inline-flex; padding:4px 11px; border-radius:999px; background:rgba(138,160,196,.12); border:1px solid var(--line); color:var(--muted); font-size:12px; }
 @media (max-width:720px) {
-  .topbar-inner { padding:11px 14px; }
-  .nav { gap:12px; font-size:13px; }
+  .topbar-inner { padding:8px 14px; min-height:60px; gap:10px; }
+  .brand { font-size:19px; gap:9px; }
+  .brand-mark { width:36px; height:36px; }
+  .nav { gap:8px; font-size:14px; }
+  .nav a { font-size:14px; padding:0 2px; }
+  .nav .nav-primary { font-size:15px; padding:7px 11px; }
   .nav a.optional { display:none; }
   .container { padding:0 14px 44px; }
   .page-hero { padding:24px 0 18px; }
@@ -315,12 +454,32 @@ a { color:var(--accent-2); }
   .success-card h2 { font-size:23px; }
   .step-body { padding-left:0; }
   .review-card { margin-left:0; }
+  .wizard-nav { gap:8px; margin-top:18px; padding-top:16px; }
+  .wizard-icon-btn { flex-basis:46px; width:46px; height:46px; border-radius:13px; }
+  .wizard-next { min-height:52px; padding:11px 14px; font-size:16px; border-radius:15px; }
   .step-visual { grid-template-columns:1fr; margin-left:0; }
   .phone-mock { min-height:0; }
   .guide-gallery { gap:10px; }
   .guide-shot figcaption { font-size:12px; }
   .app-row .btn { width:100%; }
-  .help-fab { right:12px; bottom:12px; }
+  .product-icon { width:84px; height:84px; border-radius:20px; }
+  .product-info h2 { font-size:23px; }
+}
+@media (max-width:360px) {
+  .topbar-inner { padding:8px 10px; gap:6px; }
+  .brand { font-size:17px; gap:7px; }
+  .brand-mark { width:32px; height:32px; border-radius:10px; }
+  .nav { gap:4px; }
+  .nav a { font-size:13px; }
+  .nav .nav-primary { font-size:14px; padding:6px 9px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration:.01ms !important;
+    animation-iteration-count:1 !important;
+    transition-duration:.01ms !important;
+    scroll-behavior:auto !important;
+  }
 }
 """
 
@@ -349,12 +508,64 @@ def _link_expires_text(order, settings: Settings) -> str:
     return format_dt((paid + timedelta(hours=int(settings.link_ttl_hours))).isoformat())
 
 
-def _support_url(content: Content, settings: Settings) -> str:
-    for value in (content.support_url, settings.support_url):
-        url = (value or "").strip()
-        if is_http_url(url):
-            return url
+def _normalize_support_url(value: str) -> str:
+    raw = (value or "").strip()
+    if is_http_url(raw):
+        return raw
+    if raw.startswith("@"):
+        return "https://t.me/" + raw[1:]
+    if raw.startswith("t.me/"):
+        return "https://" + raw
     return ""
+
+
+def _support_url(content: Content, settings: Settings, bot_username: str = "") -> str:
+    for value in (content.support_url, settings.support_url):
+        url = _normalize_support_url(value)
+        if url:
+            return url
+    username = str(bot_username or "").strip().lstrip("@")
+    if username:
+        return f"https://t.me/{username}"
+    return ""
+
+
+def _product_icon_url(product) -> str:
+    sku = "".join(
+        ch for ch in str(product["sku"] or "").lower() if ch.isalnum() or ch in "-_"
+    )
+    icons_dir = Path(__file__).resolve().parent / "static" / "app_icons"
+    if sku and (icons_dir / f"{sku}.png").is_file():
+        return f"/static/app_icons/{quote(sku)}.png"
+    return "/static/app_icons/_default.png"
+
+
+def _product_path(product) -> str:
+    return f"/catalog/{quote(str(product['sku'] or ''))}"
+
+
+def _qr_svg(data: str) -> str:
+    qr = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        border=2,
+        box_size=10,
+    )
+    qr.add_data(str(data))
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    size = len(matrix)
+    segments: list[str] = []
+    for y, row in enumerate(matrix):
+        for x, dark in enumerate(row):
+            if dark:
+                segments.append(f"M{x} {y}h1v1h-1z")
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
+        'shape-rendering="crispEdges">'
+        f'<rect width="{size}" height="{size}" fill="#ffffff"/>'
+        f'<path d="{"".join(segments)}" fill="#071021"/>'
+        '</svg>'
+    )
 
 
 def _apple_account_for_item(item, settings: Settings) -> tuple[str, str]:
@@ -380,16 +591,19 @@ def _app_icon_letter(name: str) -> str:
     return clean[:1].upper() if clean else "?"
 
 
-def _page(title: str, body: str, settings: Settings, content: Content, *, active: str = "") -> str:
+def _page(
+    title: str,
+    body: str,
+    settings: Settings,
+    content: Content,
+    *,
+    active: str = "",
+    bot_username: str = "",
+) -> str:
     brand = _e(content.brand_name)
-    support_url = _support_url(content, settings)
+    support_url = _support_url(content, settings, bot_username)
     support_nav = (
         f'<a href="{_e(support_url)}" target="_blank" rel="noopener">Поддержка</a>'
-        if support_url
-        else ""
-    )
-    support_fab = (
-        f'<a class="help-fab" href="{_e(support_url)}" target="_blank" rel="noopener">💬 Помощь</a>'
         if support_url
         else ""
     )
@@ -406,6 +620,7 @@ def _page(title: str, body: str, settings: Settings, content: Content, *, active
 <style>{BASE_CSS}</style>
 </head>
 <body>
+<div class="browser-top-cover" aria-hidden="true"></div>
 <header class="topbar">
   <div class="topbar-inner">
     <a class="brand" href="/">
@@ -413,7 +628,7 @@ def _page(title: str, body: str, settings: Settings, content: Content, *, active
       <span>{brand}</span>
     </a>
     <nav class="nav">
-      <a href="/catalog">Каталог</a>
+      <a class="nav-primary" href="/catalog">Каталог</a>
       <a class="optional" href="/guides">Инструкции</a>
       {support_nav}
     </nav>
@@ -426,27 +641,32 @@ def _page(title: str, body: str, settings: Settings, content: Content, *, active
     <div>{"".join(footer_links)}</div>
   </footer>
 </main>
-{support_fab}
 </body>
 </html>"""
 
 
-def _home_page(db: Database, settings: Settings, content: Content) -> str:
+def _home_page(
+    db: Database, settings: Settings, content: Content, *, bot_username: str = ""
+) -> str:
     products = db.list_products(active_only=True)
     cards = []
     for product in products:
         hit = '<span class="badge">Хит</span>' if product["is_hit"] else ""
         masked = product["masked_name"] or product["name"]
+        ios_min = str(product["ios_min"] or "").strip()
+        meta = " · ".join(part for part in (ios_min, money(product["price_rub"])) if part)
         cards.append(
-            '<div class="app-row" style="margin:10px 0">'
-            f'<div class="app-icon">{_e(_app_icon_letter(product["name"]))}</div>'
+            f'<a class="app-row app-link" href="{_e(_product_path(product))}" style="margin:10px 0">'
+            f'<img class="app-icon app-icon-img" src="{_e(_product_icon_url(product))}" alt="" loading="lazy">'
             '<div class="app-meta">'
             f'<div class="app-name-row"><strong>{_e(product["name"])}</strong>{hit}</div>'
             f'<div class="sub">На телефоне: «{_e(masked)}»</div>'
-            f'<div class="sub">{_e(product["ios_min"])} · {_e(money(product["price_rub"]))}</div>'
-            '</div></div>'
+            f'<div class="sub">{_e(meta)}</div>'
+            '</div>'
+            '<span class="app-open" aria-hidden="true">›</span>'
+            '</a>'
         )
-    support_url = _support_url(content, settings)
+    support_url = _support_url(content, settings, bot_username)
     bot_button = (
         f'<a class="btn" href="{_e(support_url)}" target="_blank" rel="noopener">Открыть Telegram-бот</a>'
         if support_url
@@ -454,7 +674,7 @@ def _home_page(db: Database, settings: Settings, content: Content) -> str:
     )
     body = (
         '<section class="page-hero">'
-        '<h1>Приложения для iPhone,<br>которых нет в App Store</h1>'
+        '<h1>Приложения для iPhone,<br>которых нет в App&nbsp;Store</h1>'
         '<div class="hero-art">✦</div>'
         '</section>'
         '<div class="card">'
@@ -470,11 +690,13 @@ def _home_page(db: Database, settings: Settings, content: Content) -> str:
         f'{"".join(cards) or "<p class=muted>Каталог пока пуст.</p>"}'
         '</div>'
     )
-    return _page("Приложения для iPhone", body, settings, content)
+    return _page("Приложения для iPhone", body, settings, content, bot_username=bot_username)
 
 
-def _order_not_found_page(settings: Settings, content: Content) -> str:
-    support_url = _support_url(content, settings)
+def _order_not_found_page(
+    settings: Settings, content: Content, *, bot_username: str = ""
+) -> str:
+    support_url = _support_url(content, settings, bot_username)
     support_button = (
         f'<a class="btn" href="{_e(support_url)}" target="_blank" rel="noopener">Написать в поддержку</a>'
         if support_url
@@ -488,7 +710,66 @@ def _order_not_found_page(settings: Settings, content: Content) -> str:
         f'<div style="margin-top:16px">{support_button}</div>'
         '</div>'
     )
-    return _page("Заказ не найден", body, settings, content)
+    return _page("Заказ не найден", body, settings, content, bot_username=bot_username)
+
+
+def _catalog_product_page(
+    db: Database,
+    product,
+    settings: Settings,
+    content: Content,
+    *,
+    bot_username: str = "",
+) -> str:
+    support_url = _support_url(content, settings, bot_username)
+    category = (
+        db.get_category(int(product["category_id"]))
+        if product["category_id"] is not None
+        else None
+    )
+    name = str(product["name"] or "Приложение")
+    icon_url = _product_icon_url(product)
+    masked = str(product["masked_name"] or "").strip()
+    version = str(product["version"] or "").strip()
+    ios_min = str(product["ios_min"] or "").strip()
+    category_title = str(category["title"] if category is not None else "").strip()
+    hit = '<span class="badge">Хит</span>' if product["is_hit"] else ""
+    sub_parts = [part for part in (category_title, f"Версия {version}" if version else "") if part]
+    facts: list[str] = []
+    if ios_min:
+        facts.append(f'<span class="pill-gray">📱 {_e(ios_min)}</span>')
+    if masked and masked != name:
+        facts.append(f'<span class="pill-gray">На телефоне: «{_e(masked)}»</span>')
+    actions: list[str] = []
+    if support_url:
+        actions.append(
+            f'<a class="btn product-primary" href="{_e(support_url)}" target="_blank" rel="noopener">'
+            "Открыть Telegram-бота</a>"
+        )
+    actions.append('<a class="btn ghost" href="/guides">Инструкция</a>')
+    actions.append('<a class="btn ghost" href="/catalog">← В каталог</a>')
+    note = str(product["note"] or "").strip()
+    if note and masked and note.casefold() == f"на телефоне: «{masked}»".casefold():
+        note = ""
+    note_html = f'<p class="product-note">{_e(note)}</p>' if note else ""
+    body = (
+        '<div class="product-top"><a class="back-link" href="/catalog">← Весь каталог</a></div>'
+        '<div class="card product-card">'
+        '<div class="product-head">'
+        f'<img class="product-icon" src="{_e(icon_url)}" alt="{_e(name)}">'
+        '<div class="product-info">'
+        f'<div class="app-name-row"><h2>{_e(name)}</h2>{hit}</div>'
+        + (f'<div class="sub">{_e(" · ".join(sub_parts))}</div>' if sub_parts else "")
+        + f'<div class="product-price">{_e(money(product["price_rub"]))}</div>'
+        '</div></div>'
+        + (f'<div class="product-facts">{"".join(facts)}</div>' if facts else "")
+        + note_html
+        + f'<div class="product-actions">{"".join(actions)}</div>'
+        '</div>'
+    )
+    return _page(
+        f"{name} — каталог", body, settings, content, bot_username=bot_username
+    )
 
 
 def _phone_mock(title: str, button: str, caption: str, ghost: bool = False) -> str:
@@ -560,6 +841,8 @@ def _order_page(
     items: list,
     settings: Settings,
     content: Content,
+    *,
+    bot_username: str = "",
 ) -> str:
     base = _base_url(request, settings)
     token = str(order["public_token"])
@@ -567,7 +850,7 @@ def _order_page(
     expired = _link_expired(order, settings)
     expires_text = _link_expires_text(order, settings)
     status = str(order["status"])
-    support_url = _support_url(content, settings)
+    support_url = _support_url(content, settings, bot_username)
 
     if status != "paid":
         status_text = "ожидает оплаты" if status == "pending" else "отменён"
@@ -579,7 +862,9 @@ def _order_page(
             '<p>Если вы только что оплатили, подождите несколько секунд и обновите страницу.</p>'
             '</div>'
         )
-        return _page(f"Заказ #{order_id}", body, settings, content)
+        return _page(
+            f"Заказ #{order_id}", body, settings, content, bot_username=bot_username
+        )
 
     parts: list[str] = []
     parts.append(
@@ -613,7 +898,13 @@ def _order_page(
             f'Напишите в поддержку и укажите номер заказа #{order_id}.</div>'
             f'<div style="margin-top:14px">{support_button}</div></div>'
         )
-        return _page(f"Заказ #{order_id}", "".join(parts), settings, content)
+        return _page(
+            f"Заказ #{order_id}",
+            "".join(parts),
+            settings,
+            content,
+            bot_username=bot_username,
+        )
 
     # Установка приложений
     app_rows = []
@@ -642,59 +933,57 @@ def _order_page(
     )
 
     # Инструкция в формате AppFinder
-    account_groups: list[tuple[str, str, list[str]]] = []
-    for item in items:
-        item_login, item_password = _apple_account_for_item(item, settings)
-        if not item_login:
-            continue
-        masked = str(item["masked_name"] or item["name"] or "").strip()
-        label = f"«{item['name']}»"
-        if masked and masked != item["name"]:
-            label += f" (на телефоне «{masked}»)"
-        for index, (group_login, group_password, labels) in enumerate(account_groups):
-            if group_login == item_login and group_password == item_password:
-                labels.append(label)
-                break
-        else:
-            account_groups.append((item_login, item_password, [label]))
-
-    credential_html = ""
-    if account_groups:
-        blocks = []
-        for index, (acct_login, acct_password, labels) in enumerate(account_groups):
-            prefix = "Для приложения " if len(labels) == 1 else "Для приложений: "
-            blocks.append(
-                f'<div class="cred-account-title">{prefix}{_e(", ".join(labels), quote_attr=False)}</div>'
-                '<div class="cred-box"><label>Apple ID (логин)</label><div class="cred-row">'
-                f'<input id="apple-login-{index}" type="text" value="{_e(acct_login)}" readonly>'
-                f'<button type="button" class="btn ghost small copy-btn" onclick="copyValue(\'apple-login-{index}\', this, \'Apple ID скопирован\')">Скопировать</button>'
+    account_groups = [
+        group for group in group_items_by_apple_account(items, settings) if group.login
+    ]
+    credential_blocks: list[str] = []
+    code_blocks: list[str] = []
+    for index, group in enumerate(account_groups):
+        labels: list[str] = []
+        for item in group.items:
+            masked = str(item["masked_name"] or item["name"] or "").strip()
+            label = f"«{item['name']}»"
+            if masked and masked != item["name"]:
+                label += f" (на телефоне «{masked}»)"
+            labels.append(label)
+        prefix = "Для приложения " if len(labels) == 1 else "Для приложений: "
+        credential_blocks.append(
+            f'<div class="cred-account-title">{prefix}{_e(", ".join(labels), quote_attr=False)}</div>'
+            '<div class="cred-box"><label>Apple ID (логин)</label><div class="cred-row">'
+            f'<input id="apple-login-{index}" type="text" value="{_e(group.login)}" readonly>'
+            f'<button type="button" class="btn ghost small copy-btn" onclick="copyValue(\'apple-login-{index}\', this, \'Apple ID скопирован\')">Скопировать</button>'
+            '</div></div>'
+        )
+        if group.password:
+            credential_blocks.append(
+                '<div class="cred-box"><label>Пароль</label><div class="cred-row">'
+                f'<input id="apple-password-{index}" type="password" value="{_e(group.password)}" readonly>'
+                f'<button type="button" class="btn ghost small" onclick="togglePassword(\'apple-password-{index}\', this)">👁️</button>'
+                f'<button type="button" class="btn ghost small copy-btn" onclick="copyValue(\'apple-password-{index}\', this, \'Пароль скопирован\')">Скопировать</button>'
                 '</div></div>'
             )
-            if acct_password:
-                blocks.append(
-                    '<div class="cred-box"><label>Пароль</label><div class="cred-row">'
-                    f'<input id="apple-password-{index}" type="password" value="{_e(acct_password)}" readonly>'
-                    f'<button type="button" class="btn ghost small" onclick="togglePassword(\'apple-password-{index}\', this)">👁️</button>'
-                    f'<button type="button" class="btn ghost small copy-btn" onclick="copyValue(\'apple-password-{index}\', this, \'Пароль скопирован\')">Скопировать</button>'
-                    '</div></div>'
-                )
-        credential_html = "".join(blocks)
+        code_blocks.append(
+            f'<div class="code-panel" data-account-key="{_e(group.key)}">'
+            f'<div class="label">КОД ПОДТВЕРЖДЕНИЯ · {_e(", ".join(labels), quote_attr=False)}</div>'
+            f'<div class="code-account">Apple ID: {_e(group.login)}</div>'
+            '<div class="code-value">Код ещё не запрошен</div>'
+            f'<div class="code-hint muted" style="font-size:13px">Нажмите кнопку ниже, когда iPhone попросит код для этого Apple ID. Код действует {int(settings.code_ttl_minutes)} мин.</div>'
+            '<div class="code-waiting" role="status" aria-live="polite">'
+            '<span class="code-spinner" aria-hidden="true"></span>'
+            '<div class="code-waiting-title">Ожидаем код…</div>'
+            '<div class="code-timer">0 сек</div>'
+            '</div>'
+            '<div class="code-request-wrap" style="margin-top:12px"><button type="button" class="btn code-request-btn" onclick="requestCode(this)">🔑 Я отправил(-а) код</button></div>'
+            '</div>'
+        )
+    if credential_blocks:
+        credential_html = "".join(credential_blocks)
     else:
         credential_html = (
             '<div class="notice" style="margin-top:10px"><div class="warnbox">Apple ID для установки пока не настроен. '
             'Напишите в поддержку — менеджер поможет завершить установку и сообщит данные для входа.</div></div>'
         )
-
-    code_html = ""
-    if account_groups:
-        code_html = (
-            '<div class="code-panel">'
-            '<div class="label">КОД ПОДТВЕРЖДЕНИЯ APPLE ID</div>'
-            '<div id="code-value" class="code-value">Код ещё не запрошен</div>'
-            '<div id="code-hint" class="muted" style="font-size:13px">Нажмите кнопку ниже, когда iPhone попросит код подтверждения.</div>'
-            '<div style="margin-top:12px"><button type="button" class="btn" onclick="requestCode(this)">🔑 Я отправил(-а) код</button></div>'
-            '</div>'
-        )
+    code_html = "".join(code_blocks)
 
     steps: list[str] = []
     steps.append(
@@ -709,7 +998,6 @@ def _order_page(
         ])
         + '</div></div>'
     )
-    steps.append(_review_block())
     steps.append(
         '<div class="step-block"><div class="step-head"><div class="step-num">2</div>'
         '<div><h3>Откройте «Настройки» и перейдите в свой профиль</h3>'
@@ -753,7 +1041,7 @@ def _order_page(
     steps.append(
         '<div class="step-block"><div class="step-head"><div class="step-num">6</div>'
         '<div><h3>Получите код подтверждения</h3>'
-        '<p>Если App Store попросит код Apple ID, нажмите кнопку ниже — мы пришлём код в течение пары минут. Когда код появится на странице, введите эти 6 цифр в окно Apple ID на iPhone.</p></div></div>'
+        '<p>Если App Store попросит код Apple ID, нажмите кнопку под нужным Apple ID — мы пришлём код в течение пары минут. Когда код появится на странице, введите эти 6 цифр в окно Apple ID на iPhone.</p></div></div>'
         f'<div class="step-body">{code_html or "<p class=muted>Код подтверждения запрашивается через поддержку.</p>"}</div></div>'
     )
     steps.append(
@@ -780,14 +1068,48 @@ def _order_page(
         ])
         + '</div></div>'
     )
-    steps_html = "".join(steps)
+    total_steps = len(steps)
+    wizard_steps: list[str] = []
+    for index, step_html in enumerate(steps):
+        attrs = f'class="step-block wizard-step" data-step="{index + 1}"'
+        if index > 0:
+            attrs += " hidden"
+        wizard_steps.append(step_html.replace('<div class="step-block"', f'<div {attrs}', 1))
+    steps_html = "".join(wizard_steps)
+    order_url = f"{base}/payment/return?orderId={quote(token)}"
+    qr_url = f"{base}/api/orders/{quote(token)}/qr.svg"
     parts.append(
-        '<div class="card"><div class="section-title">Как установить приложения</div>'
-        + steps_html
-        + '<div style="margin-top:18px"><button type="button" class="btn ghost" onclick="toggleLinkBox()">📱 Открыть на другом устройстве</button>'
-        '<div id="link-box" class="link-box"></div></div>'
+        '<div class="card" id="wizard-card"><div class="section-title">Как установить приложения</div>'
+        '<div class="wizard-progress">'
+        f'<div class="wizard-progress-track" id="wizard-progress-track" role="progressbar" aria-label="Прогресс инструкции" aria-valuemin="1" aria-valuemax="{total_steps}" aria-valuenow="1">'
+        '<div id="wizard-progress-fill" class="wizard-progress-fill"></div>'
+        '</div>'
+        f'<div id="wizard-counter" class="wizard-progress-text" aria-live="polite">Шаг 1 из {total_steps}</div>'
+        '</div>'
+        f'<div id="wizard-steps">{steps_html}</div>'
+        '<div class="wizard-nav">'
+        '<button type="button" class="wizard-icon-btn" id="wizard-home" onclick="wizardHome()" aria-label="К первому шагу" title="К первому шагу" disabled>'
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5"/><path d="M5 10.5V20h14v-9.5"/><path d="M9.5 20v-6h5v6"/></svg>'
+        '</button>'
+        '<button type="button" class="wizard-icon-btn" id="wizard-back" onclick="wizardBack()" aria-label="Назад" title="Назад" disabled>'
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>'
+        '</button>'
+        '<button type="button" class="wizard-next" id="wizard-next" onclick="wizardNext()">'
+        '<span id="wizard-next-label">Далее</span>'
+        '<svg id="wizard-next-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'
+        '<svg id="wizard-next-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none"><path d="m5 12 4.5 4.5L19 7"/></svg>'
+        '</button>'
+        '</div>'
+        '<div style="margin-top:18px"><button type="button" class="btn ghost" id="other-device-btn" aria-expanded="false" onclick="toggleLinkBox()">📱 Открыть на другом устройстве</button>'
+        '<div id="link-box" class="link-box">'
+        '<div class="qr-caption">Наведите камеру другого iPhone на QR-код</div>'
+        f'<img class="qr-image" src="{_e(qr_url)}" alt="QR-код страницы заказа">'
+        '<div class="link-url-label">Или откройте ссылку:</div>'
+        f'<a class="order-link" href="{_e(order_url)}" target="_blank" rel="noopener">{_e(order_url)}</a>'
+        '</div></div>'
         '</div>'
     )
+    parts.append(_review_block())
 
     # Дополнительные блоки: поддержка
     if support_url:
@@ -870,44 +1192,187 @@ function togglePassword(id, btn) {
   el.type = el.type === 'password' ? 'text' : 'password';
   if (btn) btn.textContent = el.type === 'password' ? '👁️' : '🙈';
 }
-function showCode(code) {
-  const el = document.getElementById('code-value');
-  if (el) el.textContent = code;
-  const hint = document.getElementById('code-hint');
-  if (hint) hint.textContent = 'Введите этот код в окно Apple ID на iPhone.';
+function codePanel(accountKey) {
+  if (accountKey) {
+    const panels = document.querySelectorAll('.code-panel');
+    for (const panel of panels) {
+      if ((panel.dataset.accountKey || '') === accountKey) return panel;
+    }
+  }
+  return document.querySelector('.code-panel');
+}
+let wizardCurrent = 0;
+function wizardSteps() {
+  return Array.from(document.querySelectorAll('#wizard-steps .wizard-step'));
+}
+function updateWizard() {
+  const steps = wizardSteps();
+  if (!steps.length) return;
+  wizardCurrent = Math.max(0, Math.min(wizardCurrent, steps.length - 1));
+  steps.forEach(function(step, index) {
+    step.hidden = index !== wizardCurrent;
+  });
+  const total = steps.length;
+  const current = wizardCurrent + 1;
+  const counter = document.getElementById('wizard-counter');
+  if (counter) counter.textContent = 'Шаг ' + current + ' из ' + total;
+  const fill = document.getElementById('wizard-progress-fill');
+  if (fill) fill.style.width = ((current / total) * 100).toFixed(2) + '%';
+  const track = document.getElementById('wizard-progress-track');
+  if (track) {
+    track.setAttribute('aria-valuenow', String(current));
+    track.setAttribute('aria-valuetext', 'Шаг ' + current + ' из ' + total);
+  }
+  const homeBtn = document.getElementById('wizard-home');
+  const backBtn = document.getElementById('wizard-back');
+  if (homeBtn) homeBtn.disabled = wizardCurrent === 0;
+  if (backBtn) backBtn.disabled = wizardCurrent === 0;
+  const isLast = wizardCurrent === total - 1;
+  const nextLabel = document.getElementById('wizard-next-label');
+  if (nextLabel) nextLabel.textContent = isLast ? 'Готово' : 'Далее';
+  const nextArrow = document.getElementById('wizard-next-arrow');
+  const nextCheck = document.getElementById('wizard-next-check');
+  if (nextArrow) nextArrow.style.display = isLast ? 'none' : '';
+  if (nextCheck) nextCheck.style.display = isLast ? '' : 'none';
+}
+function scrollToWizard() {
+  const card = document.getElementById('wizard-card');
+  if (!card) return;
+  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const top = card.getBoundingClientRect().top + window.scrollY - 76;
+  window.scrollTo({ top: Math.max(0, top), behavior: reduce ? 'auto' : 'smooth' });
+}
+function showWizardStep(index) {
+  wizardCurrent = index;
+  updateWizard();
+  scrollToWizard();
+}
+function wizardHome() {
+  if (wizardCurrent === 0) return;
+  showWizardStep(0);
+}
+function wizardBack() {
+  if (wizardCurrent <= 0) return;
+  showWizardStep(wizardCurrent - 1);
+}
+function wizardNext() {
+  const steps = wizardSteps();
+  if (!steps.length) return;
+  if (wizardCurrent >= steps.length - 1) {
+    showToast('Инструкция завершена');
+    const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
+    return;
+  }
+  showWizardStep(wizardCurrent + 1);
+}
+function stopCodeWaiting(panel) {
+  if (!panel) return;
+  if (panel._waitTimer) {
+    clearInterval(panel._waitTimer);
+    panel._waitTimer = null;
+  }
+  panel.classList.remove('is-waiting');
+  panel.removeAttribute('aria-busy');
+  const btn = panel.querySelector('.code-request-btn');
+  if (btn) btn.disabled = false;
+}
+function updateCodeTimer(panel) {
+  const timer = panel.querySelector('.code-timer');
+  if (!timer) return;
+  const start = Number(panel.dataset.waitStart || 0);
+  if (!start) return;
+  const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
+  timer.textContent = seconds + ' сек';
+}
+function startCodeWaiting(panel, requestedAt) {
+  if (!panel) return;
+  if (requestedAt) {
+    const parsed = Date.parse(requestedAt);
+    if (Number.isFinite(parsed)) panel.dataset.waitStart = String(parsed);
+  }
+  if (!panel.dataset.waitStart) panel.dataset.waitStart = String(Date.now());
+  panel.classList.add('is-waiting');
+  panel.setAttribute('aria-busy', 'true');
+  const btn = panel.querySelector('.code-request-btn');
+  if (btn) btn.disabled = true;
+  updateCodeTimer(panel);
+  if (!panel._waitTimer) {
+    panel._waitTimer = setInterval(function(){ updateCodeTimer(panel); }, 1000);
+  }
+}
+function applyAccountState(state) {
+  if (!state || !state.account_key) return;
+  const panel = codePanel(state.account_key);
+  if (!panel) return;
+  const valueEl = panel.querySelector('.code-value');
+  const hintEl = panel.querySelector('.code-hint');
+  if (state.code) {
+    stopCodeWaiting(panel);
+    if (valueEl) valueEl.textContent = state.code;
+    if (hintEl) hintEl.textContent = 'Введите этот код в окно Apple ID на iPhone. Код действует до ' + (state.expires_at_text || '—') + '.';
+    return;
+  }
+  if (state.status === 'pending') {
+    startCodeWaiting(panel, state.requested_at);
+    return;
+  }
+  stopCodeWaiting(panel);
+  if (state.status === 'expired') {
+    if (valueEl) valueEl.textContent = 'Срок кода истёк';
+    if (hintEl) hintEl.textContent = 'Код действовал ограниченное время. Запросите новый.';
+  } else if (state.status === 'replaced') {
+    if (valueEl) valueEl.textContent = 'Запрос обновлён';
+    if (hintEl) hintEl.textContent = 'Для этого Apple ID создан новый запрос кода.';
+  }
 }
 async function requestCode(btn) {
-  btn.disabled = true;
+  const panel = btn.closest('.code-panel');
+  if (!panel) return;
+  const accountKey = panel.dataset.accountKey || '';
+  const hint = panel.querySelector('.code-hint');
+  if (panel.classList.contains('is-waiting')) return;
+  delete panel.dataset.waitStart;
+  startCodeWaiting(panel, null);
   try {
-    const res = await fetch('/api/orders/' + encodeURIComponent(ORDER_TOKEN) + '/request-code', { method: 'POST' });
+    const res = await fetch('/api/orders/' + encodeURIComponent(ORDER_TOKEN) + '/request-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_key: accountKey })
+    });
     const data = await res.json();
-    const hint = document.getElementById('code-hint');
-    if (hint) hint.textContent = data.message || 'Запрос отправлен. Код появится здесь.';
-    if (data.code) showCode(data.code);
+    if (!res.ok || !data.ok) {
+      stopCodeWaiting(panel);
+      const message = data.message || 'Не удалось отправить запрос';
+      if (hint) hint.textContent = message;
+      showToast(message, true);
+      return;
+    }
+    startCodeWaiting(panel, data.requested_at || null);
+    setTimeout(pollStatus, 900);
   } catch (e) {
-    const hint = document.getElementById('code-hint');
+    stopCodeWaiting(panel);
     if (hint) hint.textContent = 'Не удалось отправить запрос. Попробуйте ещё раз.';
-  } finally {
-    btn.disabled = false;
-    setTimeout(pollStatus, 1000);
+    showToast('Не удалось отправить запрос', true);
   }
 }
 async function pollStatus() {
   try {
     const res = await fetch('/api/orders/' + encodeURIComponent(ORDER_TOKEN) + '/status');
     const data = await res.json();
-    if (data.code) showCode(data.code);
-    else if (data.requested_at) {
-      const hint = document.getElementById('code-hint');
-      if (hint) hint.textContent = 'Запрос отправлен ' + (data.requested_at_text || '') + '. Код появится здесь автоматически.';
+    if (!data.ok) return;
+    if (Array.isArray(data.accounts)) {
+      data.accounts.forEach(applyAccountState);
     }
   } catch (e) {}
 }
 function toggleLinkBox() {
   const box = document.getElementById('link-box');
   if (!box) return;
-  if (!box.textContent) box.textContent = ORDER_URL;
-  box.style.display = box.style.display === 'block' ? 'none' : 'block';
+  const isHidden = getComputedStyle(box).display === 'none';
+  box.style.display = isHidden ? 'block' : 'none';
+  const btn = document.getElementById('other-device-btn');
+  if (btn) btn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
 }
 function setRating(btn) {
   const row = document.getElementById('rating-row');
@@ -925,11 +1390,18 @@ function submitReview(btn) {
   btn.textContent = 'Спасибо!';
   btn.disabled = true;
 }
+updateWizard();
 pollStatus();
-setInterval(pollStatus, 4000);
+setInterval(pollStatus, 2500);
 </script>"""
-    script = script.replace("__ORDER_TOKEN__", json.dumps(token)).replace("__ORDER_URL__", json.dumps(base + "/payment/return?orderId=" + token))
-    return _page(f"Заказ #{order_id}", "".join(parts) + script, settings, content)
+    script = script.replace("__ORDER_TOKEN__", json.dumps(token)).replace("__ORDER_URL__", json.dumps(order_url))
+    return _page(
+        f"Заказ #{order_id}",
+        "".join(parts) + script,
+        settings,
+        content,
+        bot_username=bot_username,
+    )
 
 
 def _install_page(
@@ -938,6 +1410,8 @@ def _install_page(
     item,
     settings: Settings,
     content: Content,
+    *,
+    bot_username: str = "",
 ) -> str:
     base = _base_url(request, settings)
     token = str(order["public_token"])
@@ -960,7 +1434,9 @@ def _install_page(
         f'<a class="btn ghost block" href="{base}/payment/return?orderId={quote(token)}">← Вернуться к инструкции</a>'
         '</div>'
     )
-    return _page(f"{item['name']} — установка", body, settings, content)
+    return _page(
+        f"{item['name']} — установка", body, settings, content, bot_username=bot_username
+    )
 
 
 def create_app(
@@ -1006,26 +1482,67 @@ def create_app(
         return web.json_response({"ok": True, "service": "smartlife-web"})
 
     async def home(_: web.Request) -> web.Response:
-        return web.Response(text=_home_page(db, settings, content), content_type="text/html")
+        username = await _maybe_bot_username()
+        return web.Response(
+            text=_home_page(db, settings, content, bot_username=username or ""),
+            content_type="text/html",
+        )
+
+    async def catalog_product(request: web.Request) -> web.Response:
+        username = await _maybe_bot_username()
+        sku = str(request.match_info.get("sku") or "").strip()
+        product = db.get_product_by_sku(sku)
+        if not product or not int(product["is_active"] or 0):
+            not_found = _page(
+                "Приложение не найдено",
+                '<div class="card success-card">'
+                '<div class="success-icon" style="color:#fbbf24;background:rgba(251,191,36,.1);border-color:rgba(251,191,36,.3)">?</div>'
+                "<h2>Приложение не найдено</h2>"
+                "<p>Возможно, оно скрыто или удалено из каталога.</p>"
+                '<div style="margin-top:16px"><a class="btn" href="/catalog">← В каталог</a></div>'
+                "</div>",
+                settings,
+                content,
+                bot_username=username or "",
+            )
+            return web.Response(status=404, text=not_found, content_type="text/html")
+        return web.Response(
+            text=_catalog_product_page(
+                db, product, settings, content, bot_username=username or ""
+            ),
+            content_type="text/html",
+        )
 
     async def order_page(request: web.Request) -> web.Response:
+        username = await _maybe_bot_username()
         order = _find_order(request)
         if not order:
-            return web.Response(status=404, text=_order_not_found_page(settings, content), content_type="text/html")
-        if order["status"] == "paid":
-            try:
-                await _maybe_bot_username()
-            except Exception:
-                pass
+            return web.Response(
+                status=404,
+                text=_order_not_found_page(settings, content, bot_username=username or ""),
+                content_type="text/html",
+            )
         return web.Response(
-            text=_order_page(request, order, db.get_order_items(int(order["id"])), settings, content),
+            text=_order_page(
+                request,
+                order,
+                db.get_order_items(int(order["id"])),
+                settings,
+                content,
+                bot_username=username or "",
+            ),
             content_type="text/html",
         )
 
     async def install_page(request: web.Request) -> web.Response:
+        username = await _maybe_bot_username()
         order = _find_order(request)
         if not order or order["status"] != "paid":
-            return web.Response(status=404, text=_order_not_found_page(settings, content), content_type="text/html")
+            return web.Response(
+                status=404,
+                text=_order_not_found_page(settings, content, bot_username=username or ""),
+                content_type="text/html",
+            )
         if _link_expired(order, settings):
             return web.Response(
                 status=410,
@@ -1035,6 +1552,7 @@ def create_app(
                     '<h2>Ссылка на установку истекла</h2><p>Напишите в поддержку и укажите номер заказа.</p></div>',
                     settings,
                     content,
+                    bot_username=username or "",
                 ),
                 content_type="text/html",
             )
@@ -1044,8 +1562,17 @@ def create_app(
             raise web.HTTPNotFound()
         item = _find_item(order, pid)
         if not item:
-            return web.Response(status=404, text=_order_not_found_page(settings, content), content_type="text/html")
-        return web.Response(text=_install_page(request, order, item, settings, content), content_type="text/html")
+            return web.Response(
+                status=404,
+                text=_order_not_found_page(settings, content, bot_username=username or ""),
+                content_type="text/html",
+            )
+        return web.Response(
+            text=_install_page(
+                request, order, item, settings, content, bot_username=username or ""
+            ),
+            content_type="text/html",
+        )
 
     async def manifest(request: web.Request) -> web.Response:
         order = _find_order(request)
@@ -1148,34 +1675,64 @@ def create_app(
             return web.json_response({"ok": False, "message": "Срок ссылки истёк — напишите в поддержку"}, status=410)
         order_id = int(order["id"])
         user_id = int(order["user_id"])
-        if not db.add_code_request(order_id, user_id):
+        items = db.get_order_items(order_id)
+        groups = group_items_by_apple_account(items, settings)
+        if not groups:
+            return web.json_response(
+                {"ok": False, "message": "В заказе нет приложений для запроса кода"}, status=400
+            )
+        body: dict = {}
+        try:
+            if request.can_read_body:
+                raw = await request.json()
+                if isinstance(raw, dict):
+                    body = raw
+        except Exception:
+            body = {}
+        wanted_key = str(body.get("account_key") or "").strip()
+        group = None
+        if wanted_key:
+            group = next((g for g in groups if g.key == wanted_key), None)
+            if group is None:
+                return web.json_response(
+                    {"ok": False, "message": "Этот Apple ID не относится к заказу"}, status=400
+                )
+        elif len(groups) == 1:
+            group = groups[0]
+        else:
+            return web.json_response(
+                {"ok": False, "message": "Укажите Apple ID, для которого нужен код"}, status=400
+            )
+        req = db.create_code_request(
+            order_id,
+            user_id,
+            apple_account=group.login,
+            ttl_minutes=settings.code_ttl_minutes,
+        )
+        if req is None:
             return web.json_response(
                 {"ok": False, "message": "Слишком много запросов по этому заказу. Попробуйте позже или напишите в поддержку."},
                 status=429,
             )
-        db.mark_code_requested(order_id)
-        notified = False
-        if bot is not None and settings.admin_ids:
-            user = db.get_user(user_id)
-            uname = f"@{user['username']}" if user and user["username"] else "—"
-            text = (
-                "🔐 Запрос кода подтверждения Apple ID\n"
-                f"Заказ: #{order_id}\n"
-                f"Пользователь: {uname} (id {user_id})\n"
-                f"Чтобы выдать код, отправьте в боте: /code {order_id} 123456"
-            )
-            for admin_id in settings.admin_ids:
-                try:
-                    await bot.send_message(int(admin_id), text)
-                    notified = True
-                except Exception:
-                    log.exception("Could not notify admin %s about code request", admin_id)
+        notified = await notify_admins_code_request(bot, db, settings, int(req["id"]))
+        expires_text = format_dt(req["expires_at"]) if req["expires_at"] else ""
+        message = (
+            f"Запрос №{int(req['id'])} отправлен. Код появится здесь, как только его передадут."
+            if notified
+            else f"Запрос №{int(req['id'])} принят. Код появится здесь, как только его передадут."
+        )
+        if expires_text:
+            message += f" Действует до {expires_text}."
         return web.json_response(
             {
                 "ok": True,
-                "message": "Запрос отправлен. Код появится здесь, как только его передадут."
-                if notified
-                else "Запрос принят. Код появится здесь, как только его передадут.",
+                "request_id": int(req["id"]),
+                "account_key": group.key,
+                "apple_account": group.login,
+                "requested_at": req["created_at"] or "",
+                "expires_at": req["expires_at"] or "",
+                "expires_at_text": expires_text,
+                "message": message,
             }
         )
 
@@ -1184,20 +1741,45 @@ def create_app(
         order = db.get_order_by_public_token(token)
         if not order:
             return web.json_response({"ok": False}, status=404)
-        requested = order["code_requested_at"] or ""
+        order_id = int(order["id"])
+        items = db.get_order_items(order_id)
+        groups = group_items_by_apple_account(items, settings)
+        accounts = []
+        for group in groups:
+            row = db.get_latest_code_request(order_id, group.login)
+            state = public_code_state(row)
+            state["account_key"] = group.key
+            state["apple_account"] = group.login
+            accounts.append(state)
+        primary = accounts[0] if accounts else public_code_state(None)
         return web.json_response(
             {
                 "ok": True,
                 "paid": order["status"] == "paid",
-                "code": order["code_value"] or "",
-                "requested_at": requested,
-                "requested_at_text": format_dt(requested) if requested else "",
-                "code_sent_at": order["code_sent_at"] or "",
+                "accounts": accounts,
+                "code": primary.get("code", ""),
+                "requested_at": primary.get("requested_at", ""),
+                "requested_at_text": primary.get("requested_at_text", ""),
+                "code_sent_at": primary.get("sent_at", ""),
                 "expired": _link_expired(order, settings),
             }
         )
 
+    async def order_qr(request: web.Request) -> web.Response:
+        token = request.match_info.get("token", "")
+        order = db.get_order_by_public_token(token)
+        if not order or order["status"] != "paid":
+            raise web.HTTPNotFound()
+        base = _base_url(request, settings)
+        url = f"{base}/payment/return?orderId={quote(str(order['public_token']))}"
+        return web.Response(
+            text=_qr_svg(url),
+            content_type="image/svg+xml",
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def guides(_: web.Request) -> web.Response:
+        username = await _maybe_bot_username()
         body = (
             '<section class="page-hero"><h1>Инструкции</h1><div class="hero-art">📘</div></section>'
             '<div class="card">'
@@ -1216,13 +1798,17 @@ def create_app(
             '<div><h3>Вернитесь в свой аккаунт</h3><p>«Контент и покупки» → «Выйти» → снова «Контент и покупки» → «Продолжить».</p></div></div></div>'
             '</div>'
         )
-        return web.Response(text=_page("Инструкция", body, settings, content), content_type="text/html")
+        return web.Response(
+            text=_page("Инструкция", body, settings, content, bot_username=username or ""),
+            content_type="text/html",
+        )
 
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.is_dir():
         app.router.add_static("/static", static_dir)
     app.router.add_get("/", home)
     app.router.add_get("/catalog", home)
+    app.router.add_get("/catalog/{sku}", catalog_product)
     app.router.add_get("/guides", guides)
     app.router.add_get("/healthz", health)
     app.router.add_get("/payment/return", order_page)
@@ -1232,6 +1818,7 @@ def create_app(
     app.router.add_get("/download/{token}/{product_id}/icon.png", icon)
     app.router.add_post("/api/orders/{token}/request-code", request_code)
     app.router.add_get("/api/orders/{token}/status", order_status)
+    app.router.add_get("/api/orders/{token}/qr.svg", order_qr)
     return app
 
 

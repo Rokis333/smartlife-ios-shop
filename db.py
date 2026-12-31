@@ -9,7 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from utils import to_iso, utcnow
+from utils import parse_iso, to_iso, utcnow
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS categories (
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS orders (
     payment_provider TEXT NOT NULL DEFAULT '',
     platform TEXT NOT NULL DEFAULT 'telegram',
     public_token TEXT,
+    apple_account TEXT NOT NULL DEFAULT '',
     code_value TEXT,
     code_requested_at TEXT,
     code_sent_at TEXT
@@ -104,13 +105,31 @@ CREATE TABLE IF NOT EXISTS code_requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
-    created_at TEXT NOT NULL
+    apple_account TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    code_value TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT '',
+    sent_at TEXT,
+    answered_by INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS code_request_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id INTEGER NOT NULL REFERENCES code_requests(id) ON DELETE CASCADE,
+    admin_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(request_id, admin_id, chat_id, message_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id, sort, id);
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_code_requests ON code_requests(order_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_code_request_messages_lookup
+    ON code_request_messages(chat_id, message_id);
 """
 
 PRODUCT_FIELDS = {
@@ -182,12 +201,34 @@ class Database:
                 "payment_provider": "TEXT NOT NULL DEFAULT ''",
                 "platform": "TEXT NOT NULL DEFAULT 'telegram'",
                 "public_token": "TEXT",
+                "apple_account": "TEXT NOT NULL DEFAULT ''",
                 "code_value": "TEXT",
                 "code_requested_at": "TEXT",
                 "code_sent_at": "TEXT",
             }.items():
                 if name not in order_columns:
                     self._conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {ddl}")
+            request_columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(code_requests)").fetchall()
+            }
+            for name, ddl in {
+                "apple_account": "TEXT NOT NULL DEFAULT ''",
+                "status": "TEXT NOT NULL DEFAULT 'pending'",
+                "code_value": "TEXT",
+                "expires_at": "TEXT NOT NULL DEFAULT ''",
+                "sent_at": "TEXT",
+                "answered_by": "INTEGER",
+            }.items():
+                if name not in request_columns:
+                    self._conn.execute(f"ALTER TABLE code_requests ADD COLUMN {name} {ddl}")
+            self._conn.execute(
+                "UPDATE code_requests SET status = 'expired' "
+                "WHERE status IN ('pending', 'fulfilled') AND expires_at = ''"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_code_requests_account "
+                "ON code_requests(order_id, apple_account, created_at)"
+            )
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_public_token ON orders(public_token)"
             )
@@ -406,6 +447,12 @@ class Database:
 
     def get_product(self, product_id: int) -> sqlite3.Row | None:
         return self._conn.execute("SELECT * FROM products WHERE id = ?", (int(product_id),)).fetchone()
+
+    def get_product_by_sku(self, sku: str) -> sqlite3.Row | None:
+        clean = str(sku or "").strip()
+        if not clean:
+            return None
+        return self._conn.execute("SELECT * FROM products WHERE sku = ?", (clean,)).fetchone()
 
     def list_hits(self, limit: int = 4) -> list[sqlite3.Row]:
         return self._conn.execute(
@@ -629,6 +676,70 @@ class Database:
 
     # ---------- orders ----------
 
+    def _cart_items_for_checkout(self, user_id: int) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            """
+            SELECT p.* FROM cart_items ci
+            JOIN products p ON p.id = ci.product_id
+            WHERE ci.user_id = ? AND p.is_active = 1
+            ORDER BY p.sort, p.id
+            """,
+            (int(user_id),),
+        ).fetchall()
+
+    def _promo_for_checkout(self, user_id: int) -> tuple[sqlite3.Row | None, int]:
+        promo = self._conn.execute(
+            """
+            SELECT p.* FROM users u JOIN promos p ON p.code = u.promo_code
+            WHERE u.user_id = ?
+            """,
+            (int(user_id),),
+        ).fetchone()
+        if promo and (
+            not promo["is_active"]
+            or (promo["max_uses"] is not None and int(promo["used_count"]) >= int(promo["max_uses"]))
+        ):
+            promo = None
+        return promo, (int(promo["percent"]) if promo else 0)
+
+    def _insert_order_locked(
+        self,
+        *,
+        user_id: int,
+        items: list[sqlite3.Row],
+        subtotal: int,
+        discount: int,
+        promo_code: str | None,
+        platform: str,
+        apple_account: str,
+        now: str,
+    ) -> int:
+        total = subtotal - discount
+        cur = self._conn.execute(
+            """
+            INSERT INTO orders(
+                user_id, status, subtotal, discount, total, promo_code,
+                created_at, platform, apple_account
+            ) VALUES(?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(user_id),
+                subtotal,
+                discount,
+                total,
+                promo_code,
+                now,
+                platform,
+                apple_account,
+            ),
+        )
+        order_id = int(cur.lastrowid)
+        self._conn.executemany(
+            "INSERT INTO order_items(order_id, product_id, name, price_rub) VALUES(?, ?, ?, ?)",
+            [(order_id, int(item["id"]), item["name"], int(item["price_rub"])) for item in items],
+        )
+        return order_id
+
     def create_order_from_cart(
         self,
         user_id: int,
@@ -639,52 +750,21 @@ class Database:
     ) -> int:
         now = to_iso(utcnow())
         with self._lock, self._conn:
-            items = self._conn.execute(
-                """
-                SELECT p.* FROM cart_items ci
-                JOIN products p ON p.id = ci.product_id
-                WHERE ci.user_id = ? AND p.is_active = 1
-                ORDER BY p.sort, p.id
-                """,
-                (int(user_id),),
-            ).fetchall()
+            items = self._cart_items_for_checkout(user_id)
             if not items:
                 raise ValueError("Корзина пуста")
             subtotal = sum(int(item["price_rub"]) for item in items)
-            promo = self._conn.execute(
-                """
-                SELECT p.* FROM users u JOIN promos p ON p.code = u.promo_code
-                WHERE u.user_id = ?
-                """,
-                (int(user_id),),
-            ).fetchone()
-            if promo and (
-                not promo["is_active"]
-                or (promo["max_uses"] is not None and int(promo["used_count"]) >= int(promo["max_uses"]))
-            ):
-                promo = None
-            percent = int(promo["percent"]) if promo else 0
+            promo, percent = self._promo_for_checkout(user_id)
             discount = (subtotal * percent) // 100 if percent else 0
-            total = subtotal - discount
-            cur = self._conn.execute(
-                """
-                INSERT INTO orders(user_id, status, subtotal, discount, total, promo_code, created_at, platform)
-                VALUES(?, 'pending', ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    int(user_id),
-                    subtotal,
-                    discount,
-                    total,
-                    str(promo["code"]) if promo else None,
-                    now,
-                    platform,
-                ),
-            )
-            order_id = int(cur.lastrowid)
-            self._conn.executemany(
-                "INSERT INTO order_items(order_id, product_id, name, price_rub) VALUES(?, ?, ?, ?)",
-                [(order_id, int(item["id"]), item["name"], int(item["price_rub"])) for item in items],
+            order_id = self._insert_order_locked(
+                user_id=user_id,
+                items=items,
+                subtotal=subtotal,
+                discount=discount,
+                promo_code=str(promo["code"]) if promo else None,
+                platform=platform,
+                apple_account="",
+                now=now,
             )
             if clear_cart:
                 self._conn.execute("DELETE FROM cart_items WHERE user_id = ?", (int(user_id),))
@@ -693,6 +773,66 @@ class Database:
                     "DELETE FROM offer_acceptances WHERE user_id = ?", (int(user_id),)
                 )
             return order_id
+
+    def create_orders_by_apple_account(
+        self,
+        user_id: int,
+        accounts_by_product: dict[int, str] | None,
+        *,
+        clear_cart: bool = True,
+        clear_offer: bool = True,
+        platform: str = "telegram",
+    ) -> list[int]:
+        """Создаёт отдельный заказ на каждую группу приложений одного Apple ID."""
+        now = to_iso(utcnow())
+        mapping = accounts_by_product or {}
+        with self._lock, self._conn:
+            items = self._cart_items_for_checkout(user_id)
+            if not items:
+                raise ValueError("Корзина пуста")
+
+            groups: dict[str, list[sqlite3.Row]] = {}
+            labels: dict[str, str] = {}
+            for item in items:
+                raw = str(mapping.get(int(item["id"]), "") or "").strip()
+                key = raw.lower() or "__default__"
+                labels.setdefault(key, raw)
+                groups.setdefault(key, []).append(item)
+
+            subtotal_all = sum(int(item["price_rub"]) for item in items)
+            promo, percent = self._promo_for_checkout(user_id)
+            total_discount = (subtotal_all * percent) // 100 if percent else 0
+            entries = list(groups.items())
+            order_ids: list[int] = []
+            remaining_discount = total_discount
+            for index, (key, group_items) in enumerate(entries):
+                subtotal = sum(int(item["price_rub"]) for item in group_items)
+                if index == len(entries) - 1:
+                    discount = remaining_discount
+                elif percent:
+                    discount = min((subtotal * percent) // 100, remaining_discount)
+                else:
+                    discount = 0
+                remaining_discount -= discount
+                order_ids.append(
+                    self._insert_order_locked(
+                        user_id=user_id,
+                        items=group_items,
+                        subtotal=subtotal,
+                        discount=discount,
+                        promo_code=str(promo["code"]) if promo else None,
+                        platform=platform,
+                        apple_account=labels.get(key, ""),
+                        now=now,
+                    )
+                )
+            if clear_cart:
+                self._conn.execute("DELETE FROM cart_items WHERE user_id = ?", (int(user_id),))
+            if clear_offer:
+                self._conn.execute(
+                    "DELETE FROM offer_acceptances WHERE user_id = ?", (int(user_id),)
+                )
+            return order_ids
 
     def set_order_payment(
         self,
@@ -759,16 +899,61 @@ class Database:
             )
 
     def set_order_code(self, order_id: int, code: str) -> bool:
+        """Совместимость со старым API: пишет код в активную заявку или создаёт её."""
         clean = "".join(str(code or "").split())
         if not clean:
             return False
-        now = to_iso(utcnow())
+        clean = clean[:32]
+        now_dt = utcnow()
+        now = to_iso(now_dt)
+        expires = to_iso(now_dt + timedelta(minutes=10))
         with self._lock, self._conn:
-            cur = self._conn.execute(
+            order = self._conn.execute(
+                "SELECT * FROM orders WHERE id = ?", (int(order_id),)
+            ).fetchone()
+            if not order:
+                return False
+            self._expire_code_requests_locked(now)
+            row = self._conn.execute(
+                """
+                SELECT * FROM code_requests
+                WHERE order_id = ? AND status IN ('pending', 'fulfilled')
+                ORDER BY id DESC LIMIT 1
+                """,
+                (int(order_id),),
+            ).fetchone()
+            if row:
+                self._conn.execute(
+                    """
+                    UPDATE code_requests
+                    SET code_value = ?, status = 'fulfilled', sent_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean, now, int(row["id"])),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO code_requests(
+                        order_id, user_id, apple_account, status, code_value,
+                        created_at, expires_at, sent_at
+                    ) VALUES(?, ?, ?, 'fulfilled', ?, ?, ?, ?)
+                    """,
+                    (
+                        int(order_id),
+                        int(order["user_id"]),
+                        str(order["apple_account"] or ""),
+                        clean,
+                        now,
+                        expires,
+                        now,
+                    ),
+                )
+            self._conn.execute(
                 "UPDATE orders SET code_value = ?, code_sent_at = ? WHERE id = ?",
-                (clean[:32], now, int(order_id)),
+                (clean, now, int(order_id)),
             )
-            return cur.rowcount > 0
+            return True
 
     def get_order_items(self, order_id: int) -> list[sqlite3.Row]:
         return self._conn.execute(
@@ -860,21 +1045,203 @@ class Database:
             (cutoff,),
         ).fetchall()
 
-    def add_code_request(self, order_id: int, user_id: int, max_per_hour: int = 5) -> bool:
-        now = utcnow()
-        cutoff = to_iso(now - timedelta(hours=1))
+    def _expire_code_requests_locked(self, now: str) -> None:
+        self._conn.execute(
+            """
+            UPDATE code_requests SET status = 'expired'
+            WHERE status IN ('pending', 'fulfilled')
+              AND expires_at != '' AND expires_at <= ?
+            """,
+            (now,),
+        )
+
+    def _expire_code_requests(self) -> None:
+        with self._lock, self._conn:
+            self._expire_code_requests_locked(to_iso(utcnow()))
+
+    def create_code_request(
+        self,
+        order_id: int,
+        user_id: int,
+        apple_account: str = "",
+        ttl_minutes: int = 10,
+        max_per_hour: int = 5,
+    ) -> sqlite3.Row | None:
+        now_dt = utcnow()
+        now = to_iso(now_dt)
+        expires = to_iso(now_dt + timedelta(minutes=max(0, int(ttl_minutes))))
+        cutoff = to_iso(now_dt - timedelta(hours=1))
+        account = str(apple_account or "").strip()
         with self._lock, self._conn:
             count = self._conn.execute(
-                "SELECT COUNT(*) FROM code_requests WHERE order_id = ? AND created_at >= ?",
-                (int(order_id), cutoff),
+                """
+                SELECT COUNT(*) FROM code_requests
+                WHERE order_id = ? AND apple_account = ? AND created_at >= ?
+                """,
+                (int(order_id), account, cutoff),
             ).fetchone()[0]
             if int(count) >= int(max_per_hour):
-                return False
+                return None
+            self._expire_code_requests_locked(now)
             self._conn.execute(
-                "INSERT INTO code_requests(order_id, user_id, created_at) VALUES(?, ?, ?)",
-                (int(order_id), int(user_id), to_iso(now)),
+                """
+                UPDATE code_requests SET status = 'replaced'
+                WHERE order_id = ? AND apple_account = ?
+                  AND status IN ('pending', 'fulfilled')
+                """,
+                (int(order_id), account),
             )
-            return True
+            cur = self._conn.execute(
+                """
+                INSERT INTO code_requests(
+                    order_id, user_id, apple_account, status, created_at, expires_at
+                ) VALUES(?, ?, ?, 'pending', ?, ?)
+                """,
+                (int(order_id), int(user_id), account, now, expires),
+            )
+            request_id = int(cur.lastrowid)
+            self._conn.execute(
+                """
+                UPDATE orders
+                SET code_requested_at = ?, code_value = NULL, code_sent_at = NULL
+                WHERE id = ?
+                """,
+                (now, int(order_id)),
+            )
+            return self._conn.execute(
+                "SELECT * FROM code_requests WHERE id = ?", (request_id,)
+            ).fetchone()
+
+    def get_code_request(self, request_id: int) -> sqlite3.Row | None:
+        self._expire_code_requests()
+        return self._conn.execute(
+            "SELECT * FROM code_requests WHERE id = ?", (int(request_id),)
+        ).fetchone()
+
+    def get_latest_code_request(
+        self, order_id: int, apple_account: str = ""
+    ) -> sqlite3.Row | None:
+        self._expire_code_requests()
+        return self._conn.execute(
+            """
+            SELECT * FROM code_requests
+            WHERE order_id = ? AND apple_account = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (int(order_id), str(apple_account or "").strip()),
+        ).fetchone()
+
+    def get_active_code_request(
+        self, order_id: int, apple_account: str = ""
+    ) -> sqlite3.Row | None:
+        self._expire_code_requests()
+        return self._conn.execute(
+            """
+            SELECT * FROM code_requests
+            WHERE order_id = ? AND apple_account = ?
+              AND status IN ('pending', 'fulfilled')
+            ORDER BY id DESC LIMIT 1
+            """,
+            (int(order_id), str(apple_account or "").strip()),
+        ).fetchone()
+
+    def fulfill_code_request(
+        self, request_id: int, code: str, admin_id: int | None = None
+    ) -> tuple[str, sqlite3.Row | None]:
+        clean = str(code or "").strip()[:32]
+        if not clean:
+            return "invalid", None
+        now_dt = utcnow()
+        now = to_iso(now_dt)
+        with self._lock, self._conn:
+            self._expire_code_requests_locked(now)
+            row = self._conn.execute(
+                "SELECT * FROM code_requests WHERE id = ?", (int(request_id),)
+            ).fetchone()
+            if not row:
+                return "missing", None
+            status = str(row["status"] or "")
+            if status == "expired":
+                return "expired", row
+            if status not in ("pending", "fulfilled"):
+                return "closed", row
+            expires_dt = parse_iso(row["expires_at"]) if row["expires_at"] else None
+            if expires_dt is None or expires_dt <= now_dt:
+                self._conn.execute(
+                    "UPDATE code_requests SET status = 'expired' WHERE id = ?",
+                    (int(request_id),),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM code_requests WHERE id = ?", (int(request_id),)
+                ).fetchone()
+                return "expired", row
+            result_status = "updated" if status == "fulfilled" else "ok"
+            self._conn.execute(
+                """
+                UPDATE code_requests
+                SET code_value = ?, status = 'fulfilled', sent_at = ?,
+                    answered_by = COALESCE(?, answered_by)
+                WHERE id = ?
+                """,
+                (clean, now, admin_id, int(request_id)),
+            )
+            self._conn.execute(
+                "UPDATE orders SET code_value = ?, code_sent_at = ? WHERE id = ?",
+                (clean, now, int(row["order_id"])),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM code_requests WHERE id = ?", (int(request_id),)
+            ).fetchone()
+            return result_status, updated
+
+    def add_code_request(self, order_id: int, user_id: int, max_per_hour: int = 5) -> bool:
+        return (
+            self.create_code_request(order_id, user_id, max_per_hour=max_per_hour) is not None
+        )
+
+    def add_code_request_message(
+        self,
+        request_id: int,
+        admin_id: int,
+        chat_id: int,
+        message_id: int,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO code_request_messages(
+                    request_id, admin_id, chat_id, message_id, created_at
+                ) VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(request_id, admin_id, chat_id, message_id) DO NOTHING
+                """,
+                (
+                    int(request_id),
+                    int(admin_id),
+                    int(chat_id),
+                    int(message_id),
+                    to_iso(utcnow()),
+                ),
+            )
+
+    def get_code_request_messages(self, request_id: int) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM code_request_messages WHERE request_id = ? ORDER BY id",
+            (int(request_id),),
+        ).fetchall()
+
+    def find_code_request_by_message(
+        self, chat_id: int, message_id: int
+    ) -> sqlite3.Row | None:
+        return self._conn.execute(
+            """
+            SELECT cr.*, crm.chat_id AS reply_chat_id, crm.message_id AS reply_message_id
+            FROM code_request_messages crm
+            JOIN code_requests cr ON cr.id = crm.request_id
+            WHERE crm.chat_id = ? AND crm.message_id = ?
+            ORDER BY crm.id DESC LIMIT 1
+            """,
+            (int(chat_id), int(message_id)),
+        ).fetchone()
 
     # ---------- stats ----------
 

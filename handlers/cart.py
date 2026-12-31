@@ -8,6 +8,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
+from apple_accounts import account_for_cart_items
 from config import Content, Settings
 from db import Database
 from handlers.common import edit_screen
@@ -172,28 +173,49 @@ def build_cart_router(
             return
 
         bot: Bot = callback.bot  # type: ignore[assignment]
+        accounts_map = account_for_cart_items(totals.items, settings)
+
         if totals.total == 0 or settings.payment_mode == "demo":
             try:
-                order_id = db.create_order_from_cart(
-                    user_id, clear_cart=True, clear_offer=True, platform="telegram"
+                order_ids = db.create_orders_by_apple_account(
+                    user_id,
+                    accounts_map,
+                    clear_cart=True,
+                    clear_offer=True,
+                    platform="telegram",
                 )
             except ValueError:
                 await callback.answer("Корзина пуста", show_alert=True)
                 await show_cart(callback)
                 return
             provider = method if totals.total > 0 else "free"
-            db.set_order_payment(order_id, None, None, provider=provider)
             payment_id = "demo" if settings.payment_mode == "demo" and totals.total > 0 else None
-            await activate_order(bot, db, settings, content, order_id, payment_id=payment_id)
-            order = db.get_order(order_id)
-            if order and order["status"] == "paid":
+            paid_orders = []
+            for order_id in order_ids:
+                db.set_order_payment(order_id, None, None, provider=provider)
+                await activate_order(bot, db, settings, content, order_id, payment_id=payment_id)
+                updated = db.get_order(order_id)
+                if updated and updated["status"] == "paid":
+                    paid_orders.append(updated)
+            if paid_orders:
                 label = method_label(provider) if provider != "free" else "бесплатно"
-                text = (
-                    f"✅ <b>Заказ #{order_id} оплачен</b>\n{SEP}\n"
-                    f"Сумма: <b>{money(order['total'])}</b>\n"
-                    f"Способ: {esc(label)}\n\n"
-                    "Ссылки на установку и инструкции отправлены сообщениями ниже."
-                )
+                if len(paid_orders) == 1:
+                    order = paid_orders[0]
+                    text = (
+                        f"✅ <b>Заказ #{int(order['id'])} оплачен</b>\n{SEP}\n"
+                        f"Сумма: <b>{money(order['total'])}</b>\n"
+                        f"Способ: {esc(label)}\n\n"
+                        "Ссылки на установку и инструкции отправлены сообщениями ниже."
+                    )
+                else:
+                    numbers = ", ".join(f"#{int(order['id'])}" for order in paid_orders)
+                    text = (
+                        f"✅ <b>Оплачено заказов: {len(paid_orders)}</b>\n{SEP}\n"
+                        f"Заказы: {numbers} (разделены по Apple ID)\n"
+                        f"Сумма: <b>{money(sum(int(order['total']) for order in paid_orders))}</b>\n"
+                        f"Способ: {esc(label)}\n\n"
+                        "Для каждого заказа отправлено отдельное сообщение со ссылкой на установку."
+                    )
                 kb = InlineKeyboardMarkup(
                     inline_keyboard=[
                         [btn("📦 Мои заказы", "orders"), btn("🛍 Каталог", "catalog")],
@@ -201,7 +223,11 @@ def build_cart_router(
                     ]
                 )
             else:
-                screen = order_detail_screen(db, content, settings, user_id, order_id)
+                screen = (
+                    order_detail_screen(db, content, settings, user_id, order_ids[-1])
+                    if order_ids
+                    else None
+                )
                 text, kb = screen if screen else screen_for(user_id)
             await callback.answer()
             await edit_screen(callback, text, kb)
@@ -215,20 +241,30 @@ def build_cart_router(
 
         if method == "telegram_stars":
             try:
-                order_id = db.create_order_from_cart(
-                    user_id, clear_cart=False, clear_offer=False, platform="telegram"
+                order_ids = db.create_orders_by_apple_account(
+                    user_id,
+                    accounts_map,
+                    clear_cart=False,
+                    clear_offer=False,
+                    platform="telegram",
                 )
             except ValueError:
                 await callback.answer("Корзина пуста", show_alert=True)
                 await show_cart(callback)
                 return
-            db.set_order_payment(order_id, None, None, provider="telegram_stars")
-            order = db.get_order(order_id)
+            created_orders = []
             try:
-                await send_stars_invoice(bot, db, settings, content, order)
+                for order_id in order_ids:
+                    db.set_order_payment(order_id, None, None, provider="telegram_stars")
+                    order = db.get_order(order_id)
+                    if not order:
+                        raise RuntimeError(f"Order #{order_id} not found")
+                    await send_stars_invoice(bot, db, settings, content, order)
+                    created_orders.append(order)
             except Exception as exc:
-                log.warning("Stars invoice failed for order #%s: %s", order_id, exc)
-                db.cancel_order(order_id)
+                log.warning("Stars invoice failed: %s", exc)
+                for order_id in order_ids:
+                    db.cancel_order(order_id)
                 await callback.answer(
                     "Не удалось выставить счёт в звёздах. Попробуйте позже.", show_alert=True
                 )
@@ -236,12 +272,26 @@ def build_cart_router(
                 return
             db.clear_cart(user_id)
             db.clear_offer(user_id)
-            stars = stars_for_rub(settings.stars_per_rub, int(order["total"]))
-            text = (
-                f"⭐ <b>Счёт на оплату звёздами отправлен</b>\n{SEP}\n"
-                f"Заказ #{order_id}\nК оплате: <b>{stars} ⭐</b>\n\n"
-                "После оплаты в Telegram бот пришлёт ссылки и инструкции автоматически."
-            )
+            if len(created_orders) == 1:
+                order = created_orders[0]
+                stars = stars_for_rub(settings.stars_per_rub, int(order["total"]))
+                text = (
+                    f"⭐ <b>Счёт на оплату звёздами отправлен</b>\n{SEP}\n"
+                    f"Заказ #{int(order['id'])}\nК оплате: <b>{stars} ⭐</b>\n\n"
+                    "После оплаты в Telegram бот пришлёт ссылки и инструкции автоматически."
+                )
+            else:
+                total_stars = sum(
+                    stars_for_rub(settings.stars_per_rub, int(order["total"]))
+                    for order in created_orders
+                )
+                numbers = ", ".join(f"#{int(order['id'])}" for order in created_orders)
+                text = (
+                    f"⭐ <b>Счета на оплату звёздами отправлены</b>\n{SEP}\n"
+                    f"Заказы: {numbers} (разделены по Apple ID)\n"
+                    f"Всего к оплате: <b>{total_stars} ⭐</b>\n\n"
+                    "Оплатите каждый счёт отдельно. После оплаты бот пришлёт ссылки и инструкции автоматически."
+                )
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [btn("📦 Мои заказы", "orders"), btn("🏠 Главное меню", "menu")]
@@ -256,26 +306,57 @@ def build_cart_router(
             return
 
         try:
-            order_id = db.create_order_from_cart(
-                user_id, clear_cart=False, clear_offer=False, platform="telegram"
+            order_ids = db.create_orders_by_apple_account(
+                user_id,
+                accounts_map,
+                clear_cart=False,
+                clear_offer=False,
+                platform="telegram",
             )
         except ValueError:
             await callback.answer("Корзина пуста", show_alert=True)
             await show_cart(callback)
             return
-        db.set_order_payment(order_id, None, None, provider=method)
-        order = db.get_order(order_id)
+
         try:
             me = await bot.get_me()
-            return_url = f"https://t.me/{me.username}?start=order_{order_id}"
-            payment_id, payment_url = await payment_manager.create_payment(
-                method, order, return_url
-            )
-            if not payment_id:
-                raise PaymentError("Платёжная система не вернула идентификатор платежа")
-            db.set_order_payment(order_id, payment_id, payment_url or None)
+            results: list[tuple[int, str, str]] = []
+            for order_id in order_ids:
+                db.set_order_payment(order_id, None, None, provider=method)
+                order = db.get_order(order_id)
+                if not order:
+                    raise PaymentError(f"Заказ #{order_id} не найден")
+                return_url = f"https://t.me/{me.username}?start=order_{order_id}"
+                payment_id, payment_url = await payment_manager.create_payment(
+                    method, order, return_url
+                )
+                if not payment_id:
+                    raise PaymentError("Платёжная система не вернула идентификатор платежа")
+                db.set_order_payment(order_id, payment_id, payment_url or None)
+                results.append((order_id, str(payment_id), payment_url or ""))
             db.clear_cart(user_id)
             db.clear_offer(user_id)
+        except PaymentError as exc:
+            log.warning("Payment creation failed: %s", exc)
+            for order_id in order_ids:
+                db.cancel_order(order_id)
+            await callback.answer(
+                "Не удалось создать платёж. Попробуйте ещё раз чуть позже.", show_alert=True
+            )
+            await show_cart(callback)
+            return
+        except Exception:
+            log.exception("Unexpected error while creating payment")
+            for order_id in order_ids:
+                db.cancel_order(order_id)
+            await callback.answer(
+                "Не удалось создать платёж. Попробуйте ещё раз чуть позже.", show_alert=True
+            )
+            await show_cart(callback)
+            return
+
+        if len(results) == 1:
+            order_id, payment_id, payment_url = results[0]
             updated = db.get_order(order_id)
             if payment_url:
                 text, kb = payment_pending_screen(updated, content)
@@ -283,22 +364,43 @@ def build_cart_router(
                 await activate_order(bot, db, settings, content, order_id, payment_id=payment_id)
                 screen = order_detail_screen(db, content, settings, user_id, order_id)
                 text, kb = screen if screen else screen_for(user_id)
-            await callback.answer()
-            await edit_screen(callback, text, kb)
-        except PaymentError as exc:
-            log.warning("Payment creation failed for order #%s: %s", order_id, exc)
-            db.cancel_order(order_id)
-            await callback.answer(
-                "Не удалось создать платёж. Попробуйте ещё раз чуть позже.", show_alert=True
-            )
-            await show_cart(callback)
-        except Exception:
-            log.exception("Unexpected error while creating payment for order #%s", order_id)
-            db.cancel_order(order_id)
-            await callback.answer(
-                "Не удалось создать платёж. Попробуйте ещё раз чуть позже.", show_alert=True
-            )
-            await show_cart(callback)
+        else:
+            lines = ["🧾 <b>Заказы созданы и разделены по Apple ID</b>", SEP]
+            rows = []
+            for order_id, payment_id, payment_url in results:
+                updated = db.get_order(order_id)
+                if not updated:
+                    continue
+                if not payment_url and updated["status"] == "pending":
+                    await activate_order(
+                        bot, db, settings, content, order_id, payment_id=payment_id
+                    )
+                    updated = db.get_order(order_id)
+                if updated["status"] == "paid":
+                    lines.append(f"✅ Заказ #{order_id} оплачен · {money(updated['total'])}")
+                else:
+                    lines.append(
+                        f"#{order_id} · {money(updated['total'])} · "
+                        f"Apple ID: {esc(updated['apple_account'] or '—')}"
+                    )
+                    if payment_url:
+                        rows.append(
+                            [
+                                btn(
+                                    f"💳 Оплатить #{order_id} · {money(updated['total'])}",
+                                    url=payment_url,
+                                )
+                            ]
+                        )
+            lines += [
+                "",
+                "Оплатите каждый заказ отдельно — после оплаты ссылки и инструкции придут автоматически.",
+            ]
+            rows.append([btn("📦 Мои заказы", "orders"), btn("🏠 Главное меню", "menu")])
+            text = "\n".join(lines)
+            kb = InlineKeyboardMarkup(inline_keyboard=rows)
+        await callback.answer()
+        await edit_screen(callback, text, kb)
 
     @router.callback_query(F.data.startswith("order:check:"))
     async def cb_order_check(callback: CallbackQuery) -> None:

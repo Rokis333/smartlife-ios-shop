@@ -42,7 +42,7 @@ ADMIN_COMMANDS = [
     BotCommand(command="products", description="Список товаров"),
     BotCommand(command="reload", description="Обновить каталог из JSON"),
     BotCommand(command="promo", description="Создать промокод"),
-    BotCommand(command="code", description="Передать код подтверждения Apple ID"),
+    BotCommand(command="code", description="Выдать код по ID заявки"),
 ]
 
 
