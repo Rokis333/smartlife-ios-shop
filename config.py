@@ -74,6 +74,15 @@ def _parse_int(value: str | None, default: int, name: str, minimum: int = 1) -> 
     return number
 
 
+def _public_base_url() -> str:
+    value = (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not value:
+        domain = (os.getenv("DOMAIN") or "").strip().strip("/")
+        if domain:
+            value = domain if domain.startswith(("http://", "https://")) else "https://" + domain
+    return value.rstrip("/")
+
+
 def _parse_float(value: str | None, default: float, name: str) -> float:
     if value is None or not value.strip():
         return default
@@ -167,7 +176,7 @@ class Settings:
             link_ttl_hours=_parse_int(os.getenv("LINK_TTL_HOURS"), 24, "LINK_TTL_HOURS", 1),
             support_days=_parse_int(os.getenv("SUPPORT_DAYS"), 14, "SUPPORT_DAYS", 1),
             proxy_url=(os.getenv("PROXY_URL") or "").strip(),
-            public_base_url=(os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/"),
+            public_base_url=_public_base_url(),
             support_url=(os.getenv("SUPPORT_URL") or "").strip(),
             web_host=(os.getenv("WEB_HOST") or "0.0.0.0").strip(),
             web_port=_parse_int(os.getenv("PORT") or os.getenv("WEB_PORT"), 8080, "PORT", 1),
