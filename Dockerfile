@@ -1,17 +1,14 @@
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    WEB_HOST=0.0.0.0 \
-    WEB_PORT=8080
+    PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir "aiohttp>=3.9,<4"
 
-COPY . .
+COPY www_redirect.py ./
 
-EXPOSE 8080
+EXPOSE 3000
 
-CMD ["python", "bot.py"]
+CMD ["python", "www_redirect.py"]
