@@ -1,0 +1,10 @@
+{
+  "name": "smartlife-ios-shop",
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": {
+      "label": "smartLife web",
+      "visibility": "public"
+    }
+  }
+}
