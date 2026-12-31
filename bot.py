@@ -33,6 +33,7 @@ USER_COMMANDS = [
     BotCommand(command="orders", description="Мои заказы"),
     BotCommand(command="profile", description="Профиль"),
     BotCommand(command="support", description="Поддержка"),
+    BotCommand(command="paysupport", description="Помощь с оплатой"),
     BotCommand(command="cancel", description="Отменить ввод"),
 ]
 

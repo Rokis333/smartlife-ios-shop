@@ -163,3 +163,26 @@ def test_admin_reply_to_support_message_reaches_user(tmp_path):
     assert "Попробуйте переустановить приложение" in sent["text"]
     assert any("Ответ отправлен пользователю" in text for text, _ in admin_message.answers)
     db.close()
+
+
+def test_paysupport_command_opens_payment_support_form(tmp_path):
+    db = make_db(tmp_path)
+    settings = Settings(admin_ids=(999,), public_base_url="")
+    content = Content()
+    router = build_catalog_router(db, settings, content, None)
+    handler = handler_by_name(router, "cmd_paysupport")
+    state = FakeState()
+    message = FakeMessage("/paysupport")
+    asyncio.run(handler(message, state))
+
+    assert state.state == SupportForm.waiting_message.state
+    assert message.answers
+    text, kwargs = message.answers[0]
+    assert "Оплата и возврат" in text
+    assert "звёздами Telegram" in text
+    assert kwargs.get("reply_markup") is not None
+
+    from bot import USER_COMMANDS
+
+    assert any(command.command == "paysupport" for command in USER_COMMANDS)
+    db.close()

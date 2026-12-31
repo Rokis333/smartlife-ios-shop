@@ -76,6 +76,20 @@ def build_catalog_router(
         rows.append([btn("🏠 Главное меню", "menu")])
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
+    def paysupport_screen() -> tuple[str, InlineKeyboardMarkup]:
+        text = render_template(content.support_text, content, settings)
+        text += (
+            "\n\n<b>Оплата и возврат</b>\n"
+            "Если нужна помощь по оплате заказа или возврат средств за оплату "
+            "звёздами Telegram — опишите ситуацию следующим сообщением. "
+            "Укажите номер заказа, если он уже есть."
+        )
+        rows = []
+        if is_http_url(content.support_url):
+            rows.append([btn("💬 Написать в поддержку", url=content.support_url.strip())])
+        rows.append([btn("🏠 Главное меню", "menu")])
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
     def profile_for(user) -> tuple[str, InlineKeyboardMarkup]:
         name = user.full_name or user.first_name or "—"
         return profile_screen(db, content, settings, user.id, name)
@@ -138,6 +152,13 @@ def build_catalog_router(
     async def cmd_orders(message: Message, state: FSMContext) -> None:
         await state.clear()
         text, kb = orders_screen(db, content, settings, message.from_user.id)
+        await message.answer(text, reply_markup=kb)
+
+    @router.message(Command("paysupport"))
+    async def cmd_paysupport(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        text, kb = paysupport_screen()
+        await state.set_state(SupportForm.waiting_message)
         await message.answer(text, reply_markup=kb)
 
     @router.message(Command("support", "how", "offer"))
