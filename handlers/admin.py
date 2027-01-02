@@ -73,7 +73,7 @@ class ReplyToCodeRequest(BaseFilter):
 
 
 class ReplyToSupport(BaseFilter):
-    """Срабатывает, если админ ответил (reply) на уведомление об обращении в поддержку."""
+    """Срабатывает, если админ ответил (reply) на уведомление о тикете поддержки."""
 
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -83,10 +83,15 @@ class ReplyToSupport(BaseFilter):
         chat = getattr(message, "chat", None)
         if not reply or not chat:
             return False
-        ticket = self.db.find_support_request(int(chat.id), int(reply.message_id))
-        if not ticket:
+        ticket = self.db.find_support_ticket_by_admin_message(
+            int(chat.id), int(reply.message_id)
+        )
+        if ticket:
+            return {"support_ticket": ticket, "support_ticket_is_new": True}
+        legacy = self.db.find_support_request(int(chat.id), int(reply.message_id))
+        if not legacy:
             return False
-        return {"support_ticket": ticket}
+        return {"support_ticket": legacy, "support_ticket_is_new": False}
 
 
 class AddProduct(StatesGroup):
@@ -343,13 +348,45 @@ def build_admin_router(
 
     @router.message(ReplyToSupport(db), F.text, ~F.text.startswith("/"))
     async def msg_reply_support(
-        message: Message, state: FSMContext, support_ticket
+        message: Message,
+        state: FSMContext,
+        support_ticket,
+        support_ticket_is_new: bool = False,
     ) -> None:
         await state.clear()
         user_id = int(support_ticket["user_id"])
         text = (message.text or "").strip()
         if not text:
             await message.answer("Отправьте ответ пользователю текстом.")
+            return
+        if support_ticket_is_new:
+            ticket_id = int(support_ticket["id"])
+            if not db.add_support_ticket_message(
+                ticket_id, int(message.from_user.id), "admin", text
+            ):
+                await message.answer("Обращение не найдено.")
+                return
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("📂 Открыть обращение", f"ticket:view:{ticket_id}")],
+                    [btn("✍️ Написать в обращение", f"ticket:reply:{ticket_id}")],
+                ]
+            )
+            try:
+                await message.bot.send_message(
+                    chat_id=user_id,
+                    text=f"💬 <b>Ответ поддержки · обращение #{ticket_id}</b>\n{esc(text)}",
+                    reply_markup=kb,
+                )
+            except Exception:
+                log.exception("Failed to send support ticket #%s reply to user %s", ticket_id, user_id)
+                await message.answer(
+                    "Не удалось отправить ответ пользователю — возможно, он заблокировал бота."
+                )
+                return
+            await message.answer(
+                f"✅ Ответ отправлен пользователю (обращение #{ticket_id})."
+            )
             return
         try:
             await message.bot.send_message(

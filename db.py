@@ -148,6 +148,34 @@ CREATE TABLE IF NOT EXISTS support_messages (
     UNIQUE(admin_chat_id, admin_message_id)
 );
 
+CREATE TABLE IF NOT EXISTS support_tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS support_ticket_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+    author_id INTEGER NOT NULL DEFAULT 0,
+    direction TEXT NOT NULL DEFAULT 'user',
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS support_ticket_admin_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+    admin_id INTEGER NOT NULL,
+    admin_chat_id INTEGER NOT NULL,
+    admin_message_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(admin_chat_id, admin_message_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id, sort, id);
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
@@ -156,6 +184,12 @@ CREATE INDEX IF NOT EXISTS idx_code_request_messages_lookup
     ON code_request_messages(chat_id, message_id);
 CREATE INDEX IF NOT EXISTS idx_support_messages_lookup
     ON support_messages(admin_chat_id, admin_message_id);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_user
+    ON support_tickets(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_support_ticket_messages_ticket
+    ON support_ticket_messages(ticket_id, id);
+CREATE INDEX IF NOT EXISTS idx_support_ticket_admin_lookup
+    ON support_ticket_admin_messages(admin_chat_id, admin_message_id);
 """
 
 PRODUCT_FIELDS = {
@@ -1485,6 +1519,151 @@ class Database:
             SELECT * FROM support_messages
             WHERE admin_chat_id = ? AND admin_message_id = ?
             ORDER BY id DESC LIMIT 1
+            """,
+            (int(chat_id), int(message_id)),
+        ).fetchone()
+
+    # ---------- support tickets ----------
+
+    def create_support_ticket(self, user_id: int, text: str, subject: str = "") -> int:
+        clean = (text or "").strip()
+        if not clean:
+            raise ValueError("Текст обращения не может быть пустым")
+        now = to_iso(utcnow())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO support_tickets (user_id, subject, status, created_at, updated_at)
+                VALUES (?, ?, 'open', ?, ?)
+                """,
+                (int(user_id), (subject or "").strip()[:200], now, now),
+            )
+            ticket_id = int(cur.lastrowid)
+            self._conn.execute(
+                """
+                INSERT INTO support_ticket_messages
+                    (ticket_id, author_id, direction, text, created_at)
+                VALUES (?, ?, 'user', ?, ?)
+                """,
+                (ticket_id, int(user_id), clean, now),
+            )
+        return ticket_id
+
+    def get_user_support_tickets(
+        self, user_id: int, limit: int = 10
+    ) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            """
+            SELECT * FROM support_tickets
+            WHERE user_id = ?
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            (int(user_id), int(limit)),
+        ).fetchall()
+
+    def get_support_ticket(self, ticket_id: int) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM support_tickets WHERE id = ?",
+            (int(ticket_id),),
+        ).fetchone()
+
+    def get_support_ticket_for_user(
+        self, ticket_id: int, user_id: int
+    ) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM support_tickets WHERE id = ? AND user_id = ?",
+            (int(ticket_id), int(user_id)),
+        ).fetchone()
+
+    def get_support_ticket_messages(
+        self, ticket_id: int, limit: int = 5
+    ) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            """
+            SELECT * FROM (
+                SELECT * FROM support_ticket_messages
+                WHERE ticket_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+            )
+            ORDER BY id ASC
+            """,
+            (int(ticket_id), max(1, int(limit))),
+        ).fetchall()
+
+    def add_support_ticket_message(
+        self, ticket_id: int, author_id: int, direction: str, text: str
+    ) -> bool:
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        now = to_iso(utcnow())
+        status = "answered" if direction == "admin" else "open"
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE support_tickets SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, int(ticket_id)),
+            )
+            if cur.rowcount == 0:
+                return False
+            self._conn.execute(
+                """
+                INSERT INTO support_ticket_messages
+                    (ticket_id, author_id, direction, text, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (int(ticket_id), int(author_id), direction, clean, now),
+            )
+        return True
+
+    def close_support_ticket(self, ticket_id: int, user_id: int) -> bool:
+        now = to_iso(utcnow())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE support_tickets
+                SET status = 'closed', updated_at = ?
+                WHERE id = ? AND user_id = ? AND status != 'closed'
+                """,
+                (now, int(ticket_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+
+    def save_support_ticket_admin_notification(
+        self,
+        ticket_id: int,
+        admin_id: int,
+        admin_chat_id: int,
+        admin_message_id: int,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO support_ticket_admin_messages (
+                    ticket_id, admin_id, admin_chat_id, admin_message_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    int(ticket_id),
+                    int(admin_id),
+                    int(admin_chat_id),
+                    int(admin_message_id),
+                    to_iso(utcnow()),
+                ),
+            )
+
+    def find_support_ticket_by_admin_message(
+        self, chat_id: int, message_id: int
+    ) -> sqlite3.Row | None:
+        return self._conn.execute(
+            """
+            SELECT t.*
+            FROM support_ticket_admin_messages m
+            JOIN support_tickets t ON t.id = m.ticket_id
+            WHERE m.admin_chat_id = ? AND m.admin_message_id = ?
+            ORDER BY m.id DESC LIMIT 1
             """,
             (int(chat_id), int(message_id)),
         ).fetchone()
