@@ -659,7 +659,7 @@ def _page(
 </html>"""
 
 
-LEGAL_DIR = Path(__file__).resolve().parent / "data" / "legal"
+LEGAL_DIR = Path(__file__).resolve().parent / "legal"
 
 
 def _legal_page(
