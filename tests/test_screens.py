@@ -199,3 +199,13 @@ def test_item_messages_escape_html_and_chunk(db, content, settings):
         assert len(text) <= 4096
     assert all("<script>" not in text for text, _ in messages)
     assert "Заказ" in summary_text(order, content)
+
+
+def test_main_menu_legal_document_buttons(content):
+    content.privacy_url = "https://smartappp.ru/privacy"
+    content.terms_url = "https://smartappp.ru/terms"
+    kb = main_inline_kb(content)
+    buttons = all_buttons(kb)
+    urls = {b.url: b.text for b in buttons if b.url}
+    assert urls["https://smartappp.ru/privacy"] == "🔐 Политика конфиденциальности"
+    assert urls["https://smartappp.ru/terms"] == "📄 Пользовательское соглашение"

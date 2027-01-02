@@ -114,6 +114,17 @@ def main_inline_kb(content: Content) -> InlineKeyboardMarkup:
             btn("📄 Публичная оферта", "offer"),
         ],
     ]
+    docs_buttons = []
+    if is_http_url(content.privacy_url):
+        docs_buttons.append(
+            btn("🔐 Политика конфиденциальности", url=content.privacy_url.strip())
+        )
+    if is_http_url(content.terms_url):
+        docs_buttons.append(
+            btn("📄 Пользовательское соглашение", url=content.terms_url.strip())
+        )
+    if docs_buttons:
+        rows.append(docs_buttons)
     if is_http_url(content.site_url):
         rows.append([btn("🌐 Сайт", url=content.site_url.strip())])
     return InlineKeyboardMarkup(inline_keyboard=rows)

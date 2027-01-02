@@ -659,6 +659,24 @@ def _page(
 </html>"""
 
 
+LEGAL_DIR = Path(__file__).resolve().parent / "data" / "legal"
+
+
+def _legal_page(
+    name: str,
+    title: str,
+    settings: Settings,
+    content: Content,
+    *,
+    bot_username: str = "",
+) -> str:
+    path = LEGAL_DIR / f"{name}.html"
+    if not path.is_file():
+        return ""
+    body = f'<div class="card">{path.read_text(encoding="utf-8")}</div>'
+    return _page(title, body, settings, content, bot_username=bot_username)
+
+
 def _home_page(
     db: Database, settings: Settings, content: Content, *, bot_username: str = ""
 ) -> str:
@@ -1578,6 +1596,32 @@ def create_app(
             content_type="text/html",
         )
 
+    async def privacy_page(_: web.Request) -> web.Response:
+        username = await _maybe_bot_username()
+        text = _legal_page(
+            "privacy",
+            "Политика конфиденциальности",
+            settings,
+            content,
+            bot_username=username or "",
+        )
+        if not text:
+            return web.Response(status=404, text="Документ не найден", content_type="text/plain")
+        return web.Response(text=text, content_type="text/html")
+
+    async def terms_page(_: web.Request) -> web.Response:
+        username = await _maybe_bot_username()
+        text = _legal_page(
+            "terms",
+            "Пользовательское соглашение",
+            settings,
+            content,
+            bot_username=username or "",
+        )
+        if not text:
+            return web.Response(status=404, text="Документ не найден", content_type="text/plain")
+        return web.Response(text=text, content_type="text/html")
+
     async def catalog_product(request: web.Request) -> web.Response:
         username = await _maybe_bot_username()
         sku = str(request.match_info.get("sku") or "").strip()
@@ -1994,6 +2038,8 @@ def create_app(
     app.router.add_get("/catalog", home)
     app.router.add_get("/catalog/{sku}", catalog_product)
     app.router.add_get("/prices", prices_page)
+    app.router.add_get("/privacy", privacy_page)
+    app.router.add_get("/terms", terms_page)
     app.router.add_get("/guides", guides)
     app.router.add_get("/healthz", health)
     app.router.add_get("/payment/return", order_page)

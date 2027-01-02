@@ -184,3 +184,56 @@ def test_prices_page_and_support_contact_are_public(tmp_path):
 
     asyncio.run(scenario())
     db.close()
+
+
+def test_legal_pages_and_footer_links(tmp_path):
+    db = make_db(tmp_path)
+    content = Content(
+        brand_name="SmartlifeApp",
+        support_url="https://t.me/smartLife_AppsBot",
+        privacy_url="https://smartappp.ru/privacy",
+        terms_url="https://smartappp.ru/terms",
+    )
+    app = create_app(
+        db,
+        Settings(public_base_url="https://smartappp.ru"),
+        content,
+        bot=FakeBot(),
+    )
+
+    async def scenario():
+        async with TestClient(TestServer(app)) as client:
+            r = await client.get("/")
+            assert r.status == 200
+            home = await r.text()
+            assert 'href="/privacy"' in home
+            assert 'href="/terms"' in home
+            assert "Политика конфиденциальности" in home
+            assert "Пользовательское соглашение" in home
+
+            r = await client.get("/privacy")
+            assert r.status == 200
+            privacy = await r.text()
+            assert "Политика конфиденциальности" in privacy
+            assert "2 января 2027" in privacy
+            assert "SmartlifeApp" in privacy
+            assert "https://smartappp.ru" in privacy
+            assert "https://t.me/smartLife_AppsBot" in privacy
+            assert "1. Общие положения" in privacy
+            assert "7. Изменения в Политике" in privacy
+            assert 'href="/terms"' in privacy
+
+            r = await client.get("/terms")
+            assert r.status == 200
+            terms = await r.text()
+            assert "Пользовательское соглашение" in terms
+            assert "2 января 2027" in terms
+            assert "SmartlifeApp" in terms
+            assert "https://smartappp.ru" in terms
+            assert "https://t.me/smartLife_AppsBot" in terms
+            assert "персональную страницу заказа" in terms
+            assert "10. Контактная информация" in terms
+            assert 'href="/privacy"' in terms
+
+    asyncio.run(scenario())
+    db.close()
