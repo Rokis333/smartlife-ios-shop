@@ -7,6 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from config import Content, Settings
 from db import Database
+from utils import money
 from webapp import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,6 +141,46 @@ def test_order_page_qr_link_and_support_button_with_bot_fallback(tmp_path):
 
             r = await client.get("/api/orders/ord_missing/qr.svg")
             assert r.status == 404
+
+    asyncio.run(scenario())
+    db.close()
+
+
+def test_prices_page_and_support_contact_are_public(tmp_path):
+    db = make_db(tmp_path)
+    products = db.list_products(active_only=True)
+    content = Content(
+        brand_name="SmartlifeApp",
+        support_url="https://t.me/smartLife_AppsBot",
+    )
+    app = create_app(
+        db,
+        Settings(public_base_url="https://example.test"),
+        content,
+        bot=FakeBot(),
+    )
+
+    async def scenario():
+        async with TestClient(TestServer(app)) as client:
+            r = await client.get("/")
+            assert r.status == 200
+            home = await r.text()
+            assert "SmartlifeApp" in home
+            assert 'id="support-contact"' in home
+            assert "тикет-систему в Telegram-боте" in home
+            assert "https://t.me/smartLife_AppsBot" in home
+            assert 'href="/prices"' in home
+
+            r = await client.get("/prices")
+            assert r.status == 200
+            page = await r.text()
+            assert "Цены и тарифы" in page
+            assert "тикет-систему в Telegram-боте" in page
+            assert "https://t.me/smartLife_AppsBot" in page
+            for product in products:
+                assert str(product["name"]) in page
+                assert money(product["price_rub"]) in page
+            assert 'href="/catalog"' in page
 
     asyncio.run(scenario())
     db.close()

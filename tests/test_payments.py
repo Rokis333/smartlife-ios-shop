@@ -196,6 +196,32 @@ def test_payment_manager_platega_create_and_status():
     asyncio.run(manager.close())
 
 
+def test_platega_buyer_identifier_is_stable_for_other_platforms():
+    manager = PaymentManager(
+        Settings(
+            payment_mode="live",
+            platega_merchant_id="merchant",
+            platega_secret="secret",
+            stars_per_rub=0,
+            vk_payment_methods="platega_qr",
+        )
+    )
+    calls = []
+
+    async def fake_request(method, path, payload=None):
+        calls.append(payload)
+        return {"transactionId": f"tx-{len(calls)}", "redirect": "https://pay.example/1"}
+
+    manager.platega._request = fake_request
+    first = {"id": 1, "total": 100, "user_id": 77, "platform": "vk"}
+    second = {"id": 2, "total": 200, "user_id": 77, "platform": "vk"}
+    asyncio.run(manager.create_payment("platega_qr", first, "https://vk.com"))
+    asyncio.run(manager.create_payment("platega_qr", second, "https://vk.com"))
+    assert calls[0]["metadata"]["user_email"] == "77@mail.ru"
+    assert calls[1]["metadata"]["user_email"] == "77@mail.ru"
+    asyncio.run(manager.close())
+
+
 def test_cryptobot_create_invoice_payload():
     client = CryptoBotClient("token")
     calls = []

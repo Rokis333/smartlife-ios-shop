@@ -226,6 +226,8 @@ class Content:
     support_url: str = ""
     offer_url: str = ""
     site_url: str = ""
+    privacy_url: str = ""
+    terms_url: str = ""
     support_hours: str = "Ежедневно 10:00–22:00 (МСК)"
 
     @classmethod

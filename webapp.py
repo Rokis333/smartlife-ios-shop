@@ -609,9 +609,20 @@ def _page(
         if support_url
         else ""
     )
-    footer_links = ['<a href="/catalog">Каталог</a>', '<a href="/guides">Инструкции</a>']
+    footer_links = [
+        '<a href="/catalog">Каталог</a>',
+        '<a href="/prices">Цены</a>',
+        '<a href="/guides">Инструкции</a>',
+    ]
+    if is_http_url(content.privacy_url):
+        footer_links.append('<a href="/privacy">Политика конфиденциальности</a>')
+    if is_http_url(content.terms_url):
+        footer_links.append('<a href="/terms">Пользовательское соглашение</a>')
     if support_url:
         footer_links.append(f'<a href="{_e(support_url)}" target="_blank" rel="noopener">Поддержка</a>')
+    support_note = (
+        ' · Поддержка: тикет-система в Telegram-боте' if support_url else ''
+    )
     return f"""<!doctype html>
 <html lang="ru">
 <head>
@@ -631,6 +642,7 @@ def _page(
     </a>
     <nav class="nav">
       <a class="nav-primary" href="/catalog">Каталог</a>
+      <a class="optional" href="/prices">Цены</a>
       <a class="optional" href="/guides">Инструкции</a>
       {support_nav}
     </nav>
@@ -639,7 +651,7 @@ def _page(
 <main class="container">
   {body}
   <footer class="footer">
-    <div class="footer-left"><strong>{brand}</strong> · {_e(content.support_hours)}</div>
+    <div class="footer-left"><strong>{brand}</strong> · {_e(content.support_hours)}{support_note}</div>
     <div>{"".join(footer_links)}</div>
   </footer>
 </main>
@@ -674,6 +686,11 @@ def _home_page(
         if support_url
         else ""
     )
+    support_button = (
+        f'<a class="btn" href="{_e(support_url)}" target="_blank" rel="noopener">Открыть бота и написать в поддержку</a>'
+        if support_url
+        else ""
+    )
     body = (
         '<section class="page-hero">'
         '<h1>Приложения для iPhone,<br>которых нет в App&nbsp;Store</h1>'
@@ -685,7 +702,15 @@ def _home_page(
         'После оплаты в Telegram-боте откроется персональная страница заказа: установочная ссылка, '
         'данные Apple ID, код подтверждения и пошаговая инструкция.</p>'
         f'<div style="display:flex;gap:10px;flex-wrap:wrap">{bot_button}'
-        '<a class="btn ghost" href="#catalog">Смотреть каталог</a></div>'
+        '<a class="btn ghost" href="#catalog">Смотреть каталог</a>'
+        '<a class="btn ghost" href="/prices">Цены и тарифы</a></div>'
+        '</div>'
+        '<div class="card" id="support-contact">'
+        '<div class="section-title">Поддержка</div>'
+        '<p class="muted" style="margin:0 0 12px;color:var(--muted);font-size:14px">'
+        'Поддержка работает через тикет-систему в Telegram-боте: создайте обращение, '
+        'и ответ придёт в этот же чат.</p>'
+        f'{support_button}'
         '</div>'
         '<div class="card" id="catalog">'
         '<div class="section-title">Каталог приложений</div>'
@@ -693,6 +718,62 @@ def _home_page(
         '</div>'
     )
     return _page("Приложения для iPhone", body, settings, content, bot_username=bot_username)
+
+
+def _prices_page(
+    db: Database, settings: Settings, content: Content, *, bot_username: str = ""
+) -> str:
+    products = db.list_products(active_only=True)
+    rows = []
+    for product in products:
+        name = str(product["name"] or "Приложение")
+        hit = '<span class="badge">Хит</span>' if product["is_hit"] else ""
+        masked = str(product["masked_name"] or product["name"] or "")
+        ios_min = str(product["ios_min"] or "").strip()
+        meta_parts = []
+        if ios_min:
+            meta_parts.append(ios_min)
+        if masked and masked != name:
+            meta_parts.append(f'На телефоне: «{masked}»')
+        meta = " · ".join(meta_parts) or "Актуальная версия"
+        rows.append(
+            f'<a class="app-row app-link" href="{_e(_product_path(product))}" style="margin:10px 0">'
+            f'<img class="app-icon app-icon-img" src="{_e(_product_icon_url(product))}" alt="" loading="lazy">'
+            '<div class="app-meta">'
+            f'<div class="app-name-row"><strong>{_e(name)}</strong>{hit}</div>'
+            f'<div class="sub">{_e(meta)}</div>'
+            '</div>'
+            f'<div style="font-weight:700;color:#f2e1e6;white-space:nowrap;padding-left:8px">'
+            f'{_e(money(product["price_rub"]))}</div>'
+            '</a>'
+        )
+    support_url = _support_url(content, settings, bot_username)
+    support_button = (
+        f'<a class="btn" href="{_e(support_url)}" target="_blank" rel="noopener">Открыть бота и написать в поддержку</a>'
+        if support_url
+        else ""
+    )
+    body = (
+        '<section class="page-hero">'
+        '<h1>Цены и тарифы</h1>'
+        '<div class="hero-art">₽</div>'
+        '</section>'
+        '<div class="card">'
+        '<div class="section-title">Актуальные цены</div>'
+        '<p class="muted" style="margin:0 0 14px;color:var(--muted);font-size:14px">'
+        'Оплата разовая за выбранные приложения. Итоговая сумма, скидки и промокоды '
+        'отображаются в корзине Telegram-бота.</p>'
+        f'{"".join(rows) or "<p class=muted>Каталог пока пуст.</p>"}'
+        '</div>'
+        '<div class="card">'
+        '<h2 style="margin:0 0 10px;font-size:20px">Оплата и поддержка</h2>'
+        '<p class="muted" style="margin:0 0 14px;color:var(--muted);font-size:14px">'
+        'Оплата принимается через защищённые платёжные сервисы; на сайте указаны актуальные цены. '
+        'Поддержка — через тикет-систему в Telegram-боте.</p>'
+        f'<div style="display:flex;gap:10px;flex-wrap:wrap">{support_button}</div>'
+        '</div>'
+    )
+    return _page("Цены и тарифы", body, settings, content, bot_username=bot_username)
 
 
 def _order_not_found_page(
@@ -803,7 +884,7 @@ def _guide_gallery(step: str, shots: list[tuple[str, str]]) -> str:
 def _review_block() -> str:
     return (
         '<div class="review-card review">'
-        '<h3>Как вам smartLife?</h3>'
+        '<h3>Как вам SmartlifeApp?</h3>'
         '<div class="hint">Пока приложение загружается, поделитесь впечатлениями.</div>'
         '<div style="font-weight:700;font-size:14px;margin-bottom:6px">Оцените нас</div>'
         '<div class="review-grid" id="rating-row">'
@@ -1490,6 +1571,13 @@ def create_app(
             content_type="text/html",
         )
 
+    async def prices_page(_: web.Request) -> web.Response:
+        username = await _maybe_bot_username()
+        return web.Response(
+            text=_prices_page(db, settings, content, bot_username=username or ""),
+            content_type="text/html",
+        )
+
     async def catalog_product(request: web.Request) -> web.Response:
         username = await _maybe_bot_username()
         sku = str(request.match_info.get("sku") or "").strip()
@@ -1905,6 +1993,7 @@ def create_app(
     app.router.add_get("/", home)
     app.router.add_get("/catalog", home)
     app.router.add_get("/catalog/{sku}", catalog_product)
+    app.router.add_get("/prices", prices_page)
     app.router.add_get("/guides", guides)
     app.router.add_get("/healthz", health)
     app.router.add_get("/payment/return", order_page)
